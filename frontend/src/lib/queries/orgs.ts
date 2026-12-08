@@ -25,10 +25,12 @@ type BasicFieldsSource =
 const NONPROFIT_TABLE = 'public.basic_fields_current' as const;
 const FOUNDATION_TABLE = 'public.basic_fields_pf_current' as const;
 
-// 990 uses totrevcuryea; 990-PF uses areterexpnss
+// Total revenue per filing. 990: Part I line 12 (totrevcuryea). 990-PF:
+// Part I line 12 col (a) (anreextoreex, TotalRevAndExpnssAmt). Not
+// areterexpnss: that is line 26, total expenses and disbursements.
 const REVENUE_COL = {
   [NONPROFIT_TABLE]: 'totrevcuryea',
-  [FOUNDATION_TABLE]: 'areterexpnss',
+  [FOUNDATION_TABLE]: 'anreextoreex',
 } as const;
 
 // donoadvifund encoding in basic_fields: 'true'/'1' = Yes, 'false'/'0'/''/NULL = No.
