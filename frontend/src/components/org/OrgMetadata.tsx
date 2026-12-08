@@ -88,7 +88,16 @@ export function OrgMetadata({ org, dafHighlight = false }: OrgMetadataProps) {
       </Card>
 
       <Card className="p-4">
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">Total Revenue</p>
+        {/* Summed over every filing year, so name the span: a single year in
+            Funding Details below can otherwise read larger than this "total". */}
+        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+          Total Revenue
+          {org.firstYear != null && (
+            <span className="normal-case ml-1">
+              ({org.firstYear === org.lastYear ? org.firstYear : `${org.firstYear}–${org.lastYear}`})
+            </span>
+          )}
+        </p>
         {org.totalRevenue != null ? (
           <>
             <p className="text-xl font-bold text-foreground font-serif">{formatCurrency(org.totalRevenue)}</p>
