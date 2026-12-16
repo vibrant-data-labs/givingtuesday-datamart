@@ -457,10 +457,9 @@ def test_empty_slices_match_nothing(ranking):
     assert gm.placeholder_names(g.iloc[0:0]).dtype == bool
 
 
-# --- Checkpoints -----------------------------------------------------------------
+# --- The input shape --------------------------------------------------------------
 
-# sha256 of the SQL that decides the row positions chunk checkpoints refer
-# to (the views, the universe read, the grants read), per input shape.
+# sha256 of the SQL that decides the rows a run matches (the views, the universe read, the grants read), per input shape.
 ROW_POSITION_SQL = {
     7: "2a63219916ecef8d8bef952db2177b7d6591339aeeff5ad14841f29c612c224a",
     # v8: the grants view carries foreign_country; same keys, filter and order.
@@ -472,7 +471,7 @@ def test_the_sql_that_decides_row_positions_is_pinned_to_the_input_shape():
     sql = "\n".join([*gm._view_ddl(gm.Relations()), gm.universe_sql(), gm.grants_sql()])
     digest = hashlib.sha256(sql.encode()).hexdigest()
     assert ROW_POSITION_SQL.get(gm.MATCHING_INPUT_SHAPE_VERSION) == digest, (
-        "The grants or universe SQL changed (a view, the placeholder pattern, a read): row positions can "
-        "move, and a run resumed under the same checkpoint prefix would score other rows. Bump "
+        "The grants or universe SQL changed (a view, the placeholder pattern, a read): --skip-rebuild "
+        "would take relations stamped under the old shape. Bump "
         f"MATCHING_INPUT_SHAPE_VERSION and pin {digest} under the new number."
     )

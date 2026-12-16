@@ -100,6 +100,7 @@ def scoring_digest() -> str:
     return _code_digest(
         [gm.prepare, gm.add_compare_addr, gm.clean_zip, gm.normalize_org_name, gm.clean_name, gm.join_name,
          gm.candidate_pairs, gm._block_positions, gm._blocked_pairs, gm.pair_scores, gm.score_pairs,
+         gm._similarity, gm._shared_codes, gm._equal,
          gm.filter_match_rules, address_cleaning],
         [gm.CHUNK_FILTER_RULES, gm._LEGAL_ENDINGS])
 

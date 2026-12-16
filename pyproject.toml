@@ -38,11 +38,15 @@ ingest = [
     "pandas>=2.0.0,<3.0.0",
     "polars",
     "pyarrow>=15.0.0,<23.0.0",
-    "recordlinkage",
+    "rapidfuzz>=3.0.0",       # the matcher's name and address scores
+    "jellyfish",              # the government-name guard's token twins; the corrections scout
     "requests",
     "tqdm",
     "wget",
 ]
+# The library that scored the matcher's pairs until December 2026: the tests
+# hold the scorer to it, and exploratory/government_name_guard.py uses it.
+reference = ["recordlinkage"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [

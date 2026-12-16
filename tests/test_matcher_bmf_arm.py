@@ -1,5 +1,5 @@
 """The IRS BMF alias arm of the matcher's filer universe: view definition,
-arm order kept in lockstep across the three readers, checkpoint lineage.
+arm order kept in lockstep across the three readers, source versions.
 Pure text checks and a fake connection; no database."""
 
 import re
@@ -75,23 +75,11 @@ class _FakeConnection:
         return _FakeResult([(n, self.versions[n]) for n in names if n in self.versions])
 
 
-def test_checkpoint_prefix_carries_the_bmf_version(monkeypatch):
-    monkeypatch.setattr(grant_matching, "_corrections_content_hash", lambda: "abcd1234")
-    conn = _FakeConnection({
-        "irs_990pf_grants": "2026_06_16", "irs_990_basic_fields": "2026_06_16",
-        "irs_990pf_basic_fields": "2026_06_16", "irs_eo_bmf": "2026_10_13",
-    })
-    prefix = grant_matching._resolve_checkpoint_prefix(conn, {"policy_version": "v3", "rows": 5, "digest": "1234abcd"})
-    assert prefix == ("grant_matching_checkpoints/pg_2026_06_16/bf_2026_06_16/bfpf_2026_06_16/"
-                      "bmf_2026_10_13/corr_abcd1234/rec_v3_1234abcd/shape_v8")
-
-
-def test_checkpoint_prefix_refuses_without_a_bmf_ingest(monkeypatch):
+def test_a_run_refuses_without_a_bmf_ingest():
     import pytest
-    monkeypatch.setattr(grant_matching, "_corrections_content_hash", lambda: "abcd1234")
     conn = _FakeConnection({"irs_990pf_grants": "x", "irs_990_basic_fields": "x", "irs_990pf_basic_fields": "x"})
     with pytest.raises(RuntimeError, match="irs_eo_bmf"):
-        grant_matching._resolve_checkpoint_prefix(conn, {"policy_version": "v3", "rows": 5, "digest": "1234abcd"})
+        grant_matching._source_versions(conn)
 
 
 def test_unmatched_sample_is_deterministic_and_excludes_matched_tuples():

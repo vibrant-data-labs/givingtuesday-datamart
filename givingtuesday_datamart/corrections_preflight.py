@@ -9,8 +9,8 @@ and before match_records():
 Exit code 0 = all checks pass; 1 = at least one FAIL.
 
 For each CSV row it verifies, using the matcher's own functions (``prepare``
-and ``match_slice``: the run's cleaning, blocking, scores, the CHUNK/FINAL
-threshold sets, the best-per-recipient-tuple winner resolution and the
+and ``match_slice``: the run's cleaning, blocking, scores, the final rules,
+the best-per-recipient-tuple winner resolution and the
 name-only tier) over the matcher's own SQL against the real views:
 
   (a) the row survives the DISTINCT ON universe dedup — if it collapses
@@ -43,9 +43,8 @@ recipient_ein), the slice takes:
 
 For each g in G the full competitive set is therefore present, and the
 winner computed here is the winner the full run computes. Global-run
-effects the slice doesn't replicate — chunking, the categorical dtype
-spanning the full universe, and input order on exact combined-score ties —
-don't change per-pair scores. The name-only tier asks that a name belong
+effects the slice doesn't replicate — how the blocks are cut into tasks,
+and input order on exact combined-score ties — don't change per-pair scores. The name-only tier asks that a name belong
 to one filer of the universe; every universe row under a family name is in
 the slice, so the slice answers as the universe does.
 
@@ -64,8 +63,10 @@ import argparse
 import logging
 import sys
 
-import jellyfish
+import numpy as np
 import pandas as pd
+from rapidfuzz.distance import JaroWinkler
+from rapidfuzz.process import cdist
 from sqlalchemy import text
 
 from givingtuesday_datamart._internal.db import get_session
@@ -149,10 +150,19 @@ def _keyed_corrections(csv_df: pd.DataFrame) -> pd.DataFrame:
     return _clean_like_run(keyed)
 
 
+def names_near(targets: list[str], names: np.ndarray, floor: float = FAMILY_NAME_JW_MIN) -> set[str]:
+    """The ``names`` within ``floor`` of one of ``targets`` on the matcher's
+    name score."""
+    if not len(targets) or not len(names):
+        return set()
+    scores = cdist(targets, names, scorer=JaroWinkler.normalized_similarity, dtype=np.float64, workers=-1)
+    return set(names[(scores >= floor).any(axis=0)])
+
+
 def _score_slice(universe_slice: pd.DataFrame, grants_slice: pd.DataFrame) -> pd.DataFrame:
-    """match_records' blocking → Compare on a slice: one row per candidate
+    """match_records' blocking and scores on a slice: one row per candidate
     pair with the four scores, unfiltered."""
-    return score_slice(universe_slice, grants_slice, chunk_rules=False)
+    return score_slice(universe_slice, grants_slice, rules=None)
 
 
 def _resolve_winners(features: pd.DataFrame, universe_slice: pd.DataFrame,
@@ -252,22 +262,15 @@ def run_preflight(relations: Relations = Relations()) -> int:
             )
 
     # --- (b) slice-match each correction family ------------------------
-    uniq_grant_names = pd.Series(grants["compare_name"].unique())
+    uniq_grant_names = np.asarray(grants["compare_name"].unique(), dtype=object)
     logger.info(f"unique grant names: {len(uniq_grant_names):,}")
     report_rows = []
-    # The scoring of one family can take the better part of an hour, and a
-    # connection left idle that long can be gone by the time the family's
-    # rows are counted; so the connection is opened after the scoring and
-    # closed with the family.
+    # No connection is held while a family is scored: one left idle can be
+    # gone by the time the family's rows are counted.
     for ein, fam in keyed.groupby("filerein_key", sort=True):
         fam_names = set(fam["full_name"])
         fam_zips = set(fam["clean_zip"])
-        family_names: set[str] = set()
-        for cname in sorted(set(fam["compare_name"])):
-            sims = uniq_grant_names.map(
-                lambda n: jellyfish.jaro_winkler_similarity(cname, n)
-            )
-            family_names.update(uniq_grant_names[sims >= FAMILY_NAME_JW_MIN])
+        family_names = names_near(sorted(set(fam["compare_name"])), uniq_grant_names)
         g_slice = grants[
             grants["compare_name"].isin(family_names) | grants["full_name"].isin(fam_names)
         ]
