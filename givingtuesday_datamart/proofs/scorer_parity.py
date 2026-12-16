@@ -145,7 +145,9 @@ def winners(universe_path: Path, production_path: Path, out: Path, workers: int,
 def extract(out: Path) -> None:
     """Freeze the two reads of a run, over the views as they stand: no view
     is recreated and no correction loaded, so the rows are the last run's
-    as long as no source has been loaded since."""
+    as long as no source has been loaded since. A file already in ``out``
+    is left as it is, so a universe another proof froze from the same run
+    spares the shared instance that read."""
     out.mkdir(parents=True, exist_ok=True)
     with get_session(config=datamart_config()) as session:
         connection = session.connection()
@@ -154,6 +156,9 @@ def extract(out: Path) -> None:
                         "lock_timeout = '5s'", "temp_file_limit = '12GB'", "application_name = 'scorer_parity'"):
             connection.execute(text("SET LOCAL " + setting))
         for name, query in ((UNIVERSE, gm.universe_sql()), (GRANTS, gm.grants_sql())):
+            if (out / name).exists():
+                logger.info("%s is frozen already: not read again", out / name)
+                continue
             parts = pd.read_sql_query(text(query), connection.execution_options(stream_results=True), chunksize=200_000)
             frame = pd.concat(parts, ignore_index=True)
             frame.to_parquet(out / name, index=False)
