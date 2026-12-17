@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from givingtuesday_datamart import corrections_preflight, grant_matching as gm, match_explainer
+from givingtuesday_datamart._internal.address_cleaning import USPS_MAP
 
 # The ranking tests run with the chained-assignment warning as an error: an
 # assignment in resolve_matches on a slice whose parent frame is still alive
@@ -226,7 +227,7 @@ def test_cities_compare_as_the_address_score_writes_them(grant_city, filer_city)
 
 
 def test_the_place_normalization_is_idempotent_so_line_tails_share_the_city_codes():
-    assert all(gm._place(value) == value for value in set(gm.USPS_MAP.values()))
+    assert all(gm._place(value) == value for value in set(USPS_MAP.values()))
     for value in ('ft. lauderdale', 'Mount Vernon', '15305 44th ave w, lynnwood', 'winston-salem'):
         assert gm._place(gm._place(value)) == gm._place(value)
 
