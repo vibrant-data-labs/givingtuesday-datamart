@@ -19,13 +19,11 @@ from functools import partial
 import pandas as pd
 import pytest
 
-pytest.importorskip("recordlinkage")
-
-from givingtuesday_datamart import current_grants as cg  # noqa: E402
-from givingtuesday_datamart import grant_matching as gm  # noqa: E402
-from givingtuesday_datamart._internal import db  # noqa: E402
-from test_grant_matching import Session, shows  # noqa: E402
-from test_pf_current_rules import _Connection as _BuildConnection, _Result  # noqa: E402
+from givingtuesday_datamart import current_grants as cg
+from givingtuesday_datamart import grant_matching as gm
+from givingtuesday_datamart._internal import db
+from test_grant_matching import Session, shows
+from test_pf_current_rules import _Connection as _BuildConnection, _Result
 
 VERSIONS = {"irs_990pf_grants": "2026_10_25", "irs_990_basic_fields": "2026_10_25",
             "irs_990pf_basic_fields": "2026_10_25", "irs_eo_bmf": "2026_10_13"}
@@ -259,15 +257,15 @@ def run_inputs(monkeypatch, catalog, *, skip_rebuild=False, versions_after=None,
                         lambda connection, **kw: calls.append(("views", kw["recovered_policy"])))
     monkeypatch.setattr(gm, "recovered_digest",
                         lambda connection, policy: {"policy_version": policy, "rows": 5, "digest": "0a1b2c3d"})
-    monkeypatch.setattr(gm, "_stamp_recovered", lambda build_id, recovered: calls.append(("recovered", build_id)))
+    monkeypatch.setattr(gm, "_add_source_runs", lambda build_id, entries: calls.append(("recovered", build_id)))
     monkeypatch.setattr(pd, "read_sql_query", lambda sql, connection: calls.append(("read",)) or pd.DataFrame())
-    universe, grants, prefix = gm._load_inputs(None, None, None, "build-1", skip_rebuild)
-    return calls, opened, prefix
+    gm._load_inputs(None, None, "build-1", skip_rebuild)
+    return calls, opened
 
 
 def test_a_run_reads_the_versions_once_rebuilds_between_its_sessions_and_reads_at_the_builds_budget(monkeypatch):
     catalog = {}
-    calls, opened, prefix = run_inputs(monkeypatch, catalog)
+    calls, opened = run_inputs(monkeypatch, catalog)
     bookkeeping = opened[0].connection().statements
     assert not any(sql.lstrip().startswith(("CREATE", "DROP", "TRUNCATE", "COMMENT")) for sql in bookkeeping)
     assert calls[0] == ("build", TABLES, ["committed"])                   # after the bookkeeping committed, before the reads' session
@@ -278,18 +276,16 @@ def test_a_run_reads_the_versions_once_rebuilds_between_its_sessions_and_reads_a
         ("memory",), ("corrections",), ("views", "v3"), ("recovered", "build-1"), ("read",), ("read",)]
     assert [s.outcome for s in opened] == ["committed", "committed"]
     assert sum("obj_description" in sql for sql in opened[1].connection().statements) == len(TABLES)   # the stamps, checked again
-    assert prefix.startswith(f"grant_matching_checkpoints/pg_{VERSIONS['irs_990pf_grants']}/")
-    assert prefix.endswith(f"/rec_v3_0a1b2c3d/shape_v{gm.MATCHING_INPUT_SHAPE_VERSION}")
 
 
 def test_skip_rebuild_takes_the_stamped_relations_and_rebuilds_the_rest_with_what_reads_them(monkeypatch):
     older = json.dumps(gm._current_stamp({**VERSIONS, "irs_990pf_grants": "2026_06_16"}, "build-0"))
     catalog = {f"public.{t}": (STAMP if t in TABLES[:4] else older) for t in TABLES}    # stopped at privategrants_current
-    calls, opened, _ = run_inputs(monkeypatch, catalog, skip_rebuild=True)
+    calls, opened = run_inputs(monkeypatch, catalog, skip_rebuild=True)
     assert calls[0] == ("build", ["privategrants_current", "privategrants_future_current"], ["committed"])
     assert calls.count(("read",)) == 2
     catalog = {f"public.{t}": STAMP for t in TABLES}                                       # a restart after a complete run
-    calls, opened, _ = run_inputs(monkeypatch, catalog, skip_rebuild=True)
+    calls, opened = run_inputs(monkeypatch, catalog, skip_rebuild=True)
     assert not [c for c in calls if c[0] == "build"]
     assert calls[calls.index(("memory",)):] == [
         ("memory",), ("corrections",), ("views", "v3"), ("recovered", "build-1"), ("read",), ("read",)]

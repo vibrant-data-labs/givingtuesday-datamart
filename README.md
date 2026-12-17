@@ -53,7 +53,7 @@ A dedicated Postgres database, broken into four layers:
   (`schedule_o_part_iii`).
 - **Matched grants** — `unioned_grants` is the consumer-facing grants
   table: 990-PF grants joined to their matched recipient EINs (via
-  `recordlinkage`) UNION'd with Schedule I grants. Indexed on both
+  `grant_matching.py`) UNION'd with Schedule I grants. Indexed on both
   granter and grantee EIN.
 - **Lineage** (`datamart_meta.*`) — `ingest_runs` records every staging
   ingest; `canonical_builds` records every canonical rebuild together
@@ -71,7 +71,8 @@ The package is pip-installable. Two profiles:
 pip install -e .
 
 # Full pipeline — ingestion, canonical build, grant matching.
-# Pulls boto3, polars, recordlinkage, pyarrow, etc.
+# Pulls boto3, polars, rapidfuzz, pyarrow, etc. The tests also want the
+# `reference` extra (recordlinkage, which the matcher's scorer is held to).
 pip install -e '.[ingest]'
 ```
 
@@ -244,21 +245,18 @@ To make officers part of the default refresh, flip
 
 ```bash
 # Match private-foundation grants to recipient EINs and rebuild
-# public.unioned_grants. Resumable from S3-stored chunk checkpoints.
+# public.unioned_grants. One process scores a full run in minutes; --workers N
+# adds more, each with its own copy of much of the text (see Memory below).
 python -m givingtuesday_datamart.grant_matching
 
-# Test mode: cap input row counts; chunks are written to a quarantined
-# subdirectory so they can't be confused with production checkpoints.
+# Test mode: cap input row counts. The output tables are still rebuilt.
 python -m givingtuesday_datamart.grant_matching --limit 10000
 
-# Recompute from scratch, ignoring any existing chunks.
+# Score again, ignoring the scored pairs an earlier run on the same rows saved.
 python -m givingtuesday_datamart.grant_matching --no-resume
-
-# Tune chunk size or resume parallelism.
-python -m givingtuesday_datamart.grant_matching --chunk-size 50000 --resume-workers 32
 ```
 
-Uses [`recordlinkage`](https://recordlinkage.readthedocs.io/) to compare
+Uses [RapidFuzz](https://rapidfuzz.github.io/RapidFuzz/) to compare
 private-grant recipient names + addresses against the filer universe
 (990 filers ∪ 990-PF filers ∪ the IRS Business Master File's names ∪ the
 corrections registry —
@@ -288,19 +286,32 @@ rebuilds all six filing-version-deduped `_current` relations
 ([`current_grants.py`](givingtuesday_datamart/current_grants.py), issues
 #33 and #34), and recreates the matching views — no separate step needed.
 
-Candidate-pair chunks are written to S3 keyed on the full input lineage:
-the source versions of `irs_990pf_grants` / `irs_990_basic_fields` /
-`irs_990pf_basic_fields` / `irs_eo_bmf`, the corrections CSV content hash, and
-`MATCHING_INPUT_SHAPE_VERSION` (a hand-bumped constant in
-`grant_matching.py` — bump it whenever a code change alters the input
-views' row order: dedup rules, view definitions, name normalization,
-blocking). Reruns against identical inputs resume from existing chunks;
-any input change forces a clean recompute at a fresh prefix.
+**Scoring.** A grant tuple is compared with the filer rows of its zip and,
+anywhere, of its own cleaned name: 2.3 billion pairs in October 2026. No
+rule accepts a pair whose names score under 0.70, so each zip's distinct
+names are compared first, in compiled code, and addresses only for the
+pairs that pass (`score_blocks`). The pairs are never listed. The measures
+are the ones of every earlier run (Jaro-Winkler on the name, Levenshtein on
+the address); the proof and the timings are in
+[docs/matcher-scoring-2026-12.md](docs/matcher-scoring-2026-12.md).
 
-**Memory:** the pair-indexing step holds ~800M+ candidate pairs in
-memory and needs an r7a.4xlarge-class host (~128 GB). A 16 GB laptop is
-killed at the indexing step. Checkpoints make interrupted runs cheap to
-resume on the same inputs.
+**Restarts.** The pairs the final rules accept are saved as one file,
+`s3://givingtuesday-datamart/grant_matching_scores/<fingerprint>.parquet`,
+when all are scored. The fingerprint is a hash of the rows compared, in
+order, the rules, the scoring code and RapidFuzz's version, so a run on the
+same rows takes the file and goes straight to the ranking, and any change of
+those scores afresh. A file that cannot be read is scored again. The build's
+`source_runs -> 'matcher_scores'` names the fingerprint and the build that
+scored it. Rerun with `--skip-rebuild` after a failed write phase.
+`MATCHING_INPUT_SHAPE_VERSION` in `grant_matching.py` is still bumped by
+hand when the dedup rules or the view definitions change: it is in the
+stamp `--skip-rebuild` reads.
+
+**Memory:** a full run's peak is not measured yet. In December 2026 a replay of
+2.6 million of the 4.1 million tuples in one part passed 9.2 GB when a 16 GB
+host shared with other jobs ran out, so do not run it beside other work on
+16 GB. Take a host with room to spare, keep `--workers` low, and watch the
+first run.
 
 **Storage:** two phases of the run dip the shared instance's free
 storage and give it back: the rebuild of the six `_current` relations
@@ -461,11 +472,12 @@ python -m givingtuesday_datamart.sources build-canonical
 #    a correction row no longer blocks/scores/wins — fix the CSV first.
 python -m givingtuesday_datamart.corrections_preflight
 
-# 6. Grant matching — on the big-memory host (see Memory note above).
+# 6. Grant matching — on a host with memory to spare (see Memory note above).
 #    Rebuilds the _current dedup relations and matching views itself,
 #    then matches and rebuilds privategrants_w_recipients +
 #    unioned_grants (ANALYZE + indexes included). Full recompute on new
-#    source versions (~6 h); crash-resume on identical inputs is fast.
+#    source versions, most of it the database phases since December
+#    2026; a restart on identical inputs takes the saved scores.
 python -m givingtuesday_datamart.grant_matching
 
 # 7. Regression gate — run before trusting or shipping the new match
@@ -795,7 +807,7 @@ givingtuesday_datamart/
   client/
     client.py           # GtDatamartClient — read-only, no extra dependencies
     models.py           # Frozen dataclasses returned by the client
-  grant_matching.py     # recordlinkage pipeline + S3-checkpointed resume;
+  grant_matching.py     # matching pipeline: RapidFuzz scores, rules, ranking;
                         # rebuilds privategrants_w_recipients + unioned_grants
   current_grants.py     # Filing-version dedup: *_current relations over the
                         # grants staging tables (issue #33)

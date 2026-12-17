@@ -1,7 +1,7 @@
 """Parquet I/O for Datamart pipeline checkpoints.
 
-The only live caller is ``grant_matching`` writing chunk checkpoints to
-S3; the read path uses direct boto3 in ``grant_matching._fast_read_chunk``.
+The only live caller is ``grant_matching`` saving a run's scored pairs to
+S3; the read path uses direct boto3 in ``grant_matching._read_scores``.
 This module is symmetric with that read path: writes go through
 ``boto3.put_object`` on an in-memory pyarrow buffer.
 

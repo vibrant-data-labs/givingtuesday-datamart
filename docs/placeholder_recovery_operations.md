@@ -457,8 +457,8 @@ python -m givingtuesday_datamart.corrections_preflight
 
 # 3. the run: rebuilds the _current tables, creates the view of current and
 #    recovered grants and the matching views on it, matches, writes the two
-#    output tables. Resumable; the checkpoint prefix is new, so the first
-#    start computes every chunk.
+#    output tables. A restart on the same rows takes the scored pairs the
+#    run saved.
 python -m givingtuesday_datamart.grant_matching
 
 # 4. the gate, then the recovered rows' own checks
@@ -474,10 +474,9 @@ What to expect:
   shows. Switching the policy is `placeholder_recovery view --policy`
   first, then the run. The policy and a digest of the rows (their
   count, sum and latest `loaded_at`) are read once, after the rebuild,
-  and go into the checkpoint prefix
-  (`.../corr_<hash>/rec_<policy>_<digest>/shape_v3`) and the build's
-  `source_runs`; a load between two starts of the run makes the second
-  start compute from scratch: do not load while it runs.
+  and go into the build's `source_runs`; a load between two starts of
+  the run makes the second start score from scratch: do not load while it
+  runs.
 - The run should take about what the last one did. A row with no
   address at all is no longer in the zip block, which takes 32.2M pairs
   off the regular grants (982.0M to 949.8M); the recovered grants loaded

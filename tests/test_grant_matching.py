@@ -363,14 +363,6 @@ def test_a_view_that_shows_another_policy_stops_the_run():
     assert not any("VIEW" in sql for sql in connection.ran)
 
 
-def test_the_checkpoint_prefix_names_the_recovered_grants_the_run_read():
-    class Runs(Connection):
-        def fetchall(self):
-            return [(name, "2026_06_16") for name in gm._MATCHING_INPUT_LOGICAL_NAMES]
-    prefix = gm._resolve_checkpoint_prefix(Runs(None), {"policy_version": "v3", "rows": 5, "digest": "0a1b2c3d"})
-    assert prefix.endswith(f"/rec_v3_0a1b2c3d/shape_v{gm.MATCHING_INPUT_SHAPE_VERSION}")
-
-
 def test_a_run_under_a_prefix_never_touches_the_view():
     for grants in ("scratch_matcher_grants_subset", view.VIEW):
         connection = Connection(None)
@@ -582,13 +574,6 @@ def test_each_output_table_commits_complete_with_its_index_and_statistics():
     assert [" ".join(sql.split()) for sql in second.ran[-2:]] == [
         "ANALYZE public.unioned_grants", "SELECT COUNT(*) FROM public.unioned_grants"]
     assert not any("privategrants_w_recipients" in sql and ("INDEX" in sql or sql.startswith("ANALYZE")) for sql in second.ran)
-
-
-def test_the_checkpoint_prefix_names_the_versions_the_run_read_once():
-    versions = {name: "2026_06_16" for name in gm._MATCHING_INPUT_LOGICAL_NAMES}
-    prefix = gm._resolve_checkpoint_prefix(Connection(None), {"policy_version": "v3", "rows": 5, "digest": "0a1b2c3d"},
-                                           versions={**versions, "irs_990pf_grants": "2026_10_25"})
-    assert "/pg_2026_10_25/bf_2026_06_16/" in prefix                    # no read: the fake answers no ingest_runs query
 
 
 # --- the one-word guard --------------------------------------------------------

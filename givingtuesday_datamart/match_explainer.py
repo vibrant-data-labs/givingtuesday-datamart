@@ -58,7 +58,6 @@ name.
 from __future__ import annotations
 
 import pandas as pd
-import recordlinkage
 from sqlalchemy import text
 
 from givingtuesday_datamart._internal.db import get_session
@@ -172,9 +171,7 @@ def _score_pairs(
     universe = _prep(universe)
     grants = _prep(grants)
 
-    indexer = recordlinkage.Index()
-    indexer.full()
-    links = indexer.index(universe, grants)
+    links = pd.MultiIndex.from_product([universe.index, grants.index])
     features = pair_scores(links, universe, grants)
     features.index = features.index.set_names(["universe_idx", "grant_idx"])
     features = features.reset_index()

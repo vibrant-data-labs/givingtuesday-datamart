@@ -83,7 +83,9 @@ the name-only tier ([foreign-recipients-name-only-2026-10-30.md](foreign-recipie
    `match_source` — which matches are human-assisted is queryable, and
    corrections made redundant by later matcher improvements are visible
    and prunable.
-4. **Checkpoint lineage (load-bearing)**: chunk checkpoints reference
+4. *(Superseded in December 2026: the saved scores are keyed on the rows
+   themselves, `grant_matching.scores_fingerprint`.)*
+   **Checkpoint lineage (load-bearing)**: chunk checkpoints reference
    dataframe rows *by integer position*; correction rows sort into the
    deterministic ORDER BY and shift positions. The corrections file's
    content hash therefore joins `_resolve_checkpoint_prefix`

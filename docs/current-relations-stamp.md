@@ -164,6 +164,12 @@ paid relation has a new `build_id`, so the future relation reads as stale.
 
 ### The matcher's checkpoint prefix
 
+*Superseded in December 2026: the matcher keeps no chunks any more. Its one
+file of scored pairs is named by a hash of the rows themselves
+(`grant_matching.scores_fingerprint`), so a patch changes the name without
+a prefix level, and `--no-resume` is no longer needed after one. Phase 2
+has nothing to do here.*
+
 The prefix gains a level, `in_<hash>`: a hash of the stamps of the
 matcher's inputs, which are the paid relation's stamp (naming its own
 staging inputs) and the staging stamps of `basic_fields`,

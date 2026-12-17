@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from givingtuesday_datamart import corrections_preflight, grant_matching as gm, match_explainer
+from givingtuesday_datamart._internal.address_cleaning import USPS_MAP
 
 # The ranking tests run with the chained-assignment warning as an error: an
 # assignment in resolve_matches on a slice whose parent frame is still alive
@@ -226,7 +227,7 @@ def test_cities_compare_as_the_address_score_writes_them(grant_city, filer_city)
 
 
 def test_the_place_normalization_is_idempotent_so_line_tails_share_the_city_codes():
-    assert all(gm._place(value) == value for value in set(gm.USPS_MAP.values()))
+    assert all(gm._place(value) == value for value in set(USPS_MAP.values()))
     for value in ('ft. lauderdale', 'Mount Vernon', '15305 44th ave w, lynnwood', 'winston-salem'):
         assert gm._place(gm._place(value)) == gm._place(value)
 
@@ -457,10 +458,9 @@ def test_empty_slices_match_nothing(ranking):
     assert gm.placeholder_names(g.iloc[0:0]).dtype == bool
 
 
-# --- Checkpoints -----------------------------------------------------------------
+# --- The input shape --------------------------------------------------------------
 
-# sha256 of the SQL that decides the row positions chunk checkpoints refer
-# to (the views, the universe read, the grants read), per input shape.
+# sha256 of the SQL that decides the rows a run matches (the views, the universe read, the grants read), per input shape.
 ROW_POSITION_SQL = {
     7: "2a63219916ecef8d8bef952db2177b7d6591339aeeff5ad14841f29c612c224a",
     # v8: the grants view carries foreign_country; same keys, filter and order.
@@ -472,7 +472,7 @@ def test_the_sql_that_decides_row_positions_is_pinned_to_the_input_shape():
     sql = "\n".join([*gm._view_ddl(gm.Relations()), gm.universe_sql(), gm.grants_sql()])
     digest = hashlib.sha256(sql.encode()).hexdigest()
     assert ROW_POSITION_SQL.get(gm.MATCHING_INPUT_SHAPE_VERSION) == digest, (
-        "The grants or universe SQL changed (a view, the placeholder pattern, a read): row positions can "
-        "move, and a run resumed under the same checkpoint prefix would score other rows. Bump "
+        "The grants or universe SQL changed (a view, the placeholder pattern, a read): --skip-rebuild "
+        "would take relations stamped under the old shape. Bump "
         f"MATCHING_INPUT_SHAPE_VERSION and pin {digest} under the new number."
     )

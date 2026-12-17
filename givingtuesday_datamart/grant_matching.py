@@ -1,5 +1,6 @@
 import concurrent.futures as cf
 import hashlib
+import inspect
 import io
 import json
 import multiprocessing
@@ -11,20 +12,22 @@ from functools import partial
 from pathlib import Path
 
 import boto3
-import botocore.config
+import botocore.exceptions
 import numpy as np
 import pandas as pd
 import jellyfish
+import pyarrow as pa
 import pyarrow.parquet as pq
-import recordlinkage
+import rapidfuzz
+from rapidfuzz.distance import JaroWinkler, Levenshtein
+from rapidfuzz.process import cdist, cpdist
 from sqlalchemy import text
 from tqdm import tqdm
 
 from givingtuesday_datamart._internal import parquet_cache as pqc
-from givingtuesday_datamart._internal.address_cleaning import ADDRESS_PATTERN, USPS_MAP, create_clean_address
+from givingtuesday_datamart._internal.address_cleaning import clean_address, create_clean_address
 from givingtuesday_datamart._internal.db import get_session
 from givingtuesday_datamart._internal.logger import logger
-from givingtuesday_datamart._internal.parquet_cache import _decode_json as _pqc_decode_json
 from givingtuesday_datamart.current_grants import (
     _MATCHING_VIEW_TABLES,
     _TABLES as _CURRENT_TABLES,
@@ -119,7 +122,7 @@ _PLACEHOLDER_NAME_RE = re.compile(PLACEHOLDER_REGEX.replace(r"\y", r"\b"), re.IG
 # the view of current and recovered grants shows: it is written into the
 # view's definition, and nowhere else. A run never guesses it. The rows are
 # a matching input like the staging tables, so the policy and a digest of
-# the rows are in the checkpoint prefix.
+# the rows are on the build's record.
 # What a matching run creates: eight views, the corrections table, the join
 # table and the two output tables.
 _CREATED = (
@@ -562,10 +565,8 @@ CREATE TABLE IF NOT EXISTS public.{table} (
 def _corrections_content_hash() -> str:
     """First 8 hex chars of the SHA-256 of the corrections CSV's raw bytes.
 
-    Joins the checkpoint prefix (see _resolve_checkpoint_prefix): chunk
-    checkpoints reference dataframe rows by integer position, and correction
-    rows sort into the deterministic ORDER BY and shift positions — so ANY
-    edit to the CSV must force a clean recompute, same as a source re-ingest.
+    The registry is a matching input like the staging tables: the hash is
+    on the build's record beside the ingest runs.
     """
     return hashlib.sha256(_CORRECTIONS_CSV_PATH.read_bytes()).hexdigest()[:8]
 
@@ -887,9 +888,9 @@ def rebuild_unioned_grants(connection, relations: Relations = Relations()):
         connection.execute(text(stmt.format(**names)))
 
 
-# Logical names of the four staging tables the matching pipeline reads from.
-# These are the only data dependencies whose freshness affects checkpoint
-# validity. Schedule-I grants feed unioned_grants but not the matching itself.
+# The seven keys of a grant tuple, and below them the logical names of the
+# four staging tables the matching pipeline reads from. Schedule-I grants
+# feed unioned_grants but not the matching itself.
 _KEYS = [
     'name1_key',
     'name2_key',
@@ -908,12 +909,12 @@ _MATCHING_INPUT_LOGICAL_NAMES = (
 )
 
 # Version of the SHAPE of matching's inputs — bump on ANY change that can
-# shift row positions in the input views for unchanged source data: the
-# _current dedup rules (current_grants.py), the view definitions above,
-# normalize_org_name, or the blocking scheme. Chunk checkpoints key on
-# integer row positions, and the prefix otherwise hashes only source
-# versions + the corrections CSV, so without this token such a change
-# would let a resume silently stitch features onto the wrong rows.
+# change the rows of the input views for unchanged source data: the
+# _current dedup rules (current_grants.py) or the view definitions above.
+# It is in the matcher's stamp on the _current relations, so --skip-rebuild
+# takes none built under other rules. Up to December 2026 it also keyed the
+# chunk checkpoints, which the notes below speak of; the saved scores are
+# keyed on the rows themselves (scores_fingerprint) and need no number.
 #   v2 (2026-07-30): matching reads privategrants_current instead of raw
 #   privategrants (issue #33 filing-version dedup). v1 = everything prior.
 #   v3 (2026-09-29): matching reads privategrants_current_w_recovered (the
@@ -967,19 +968,19 @@ def _insert_started_build(build_id: str, started_at: datetime, source_runs: dict
         )
 
 
-def _stamp_recovered(build_id: str, recovered: dict) -> None:
-    """Add the recovered grants a run took (the policy, the rows, their
-    digest) to its build's ``source_runs``."""
+def _add_source_runs(build_id: str, entries: dict) -> None:
+    """Add to a build's ``source_runs`` what the run only learns on its
+    way: the recovered grants it took, the scores it ranked."""
     with get_session(config=datamart_config()) as session:
         session.execute(
             text(
                 f"""
                 UPDATE {CANONICAL_BUILDS_TABLE}
-                SET source_runs = source_runs || CAST(:recovered AS JSONB)
+                SET source_runs = source_runs || CAST(:entries AS JSONB)
                 WHERE build_id = :build_id
                 """
             ),
-            {"build_id": build_id, "recovered": json.dumps({recovered_loader.TABLE: recovered})},
+            {"build_id": build_id, "entries": json.dumps(entries)},
         )
 
 
@@ -1034,54 +1035,10 @@ def _finalize_build_success(
         )
 
 
-def _resolve_checkpoint_prefix(
-    connection,
-    recovered: dict,
-    base_prefix: str = "grant_matching_checkpoints",
-    versions: dict[str, str] | None = None,
-) -> str:
-    """Build an S3 prefix that's keyed on the source versions of all four
-    upstream staging tables plus the content hash of the corrections CSV
-    and the digest of the recovered grants.
-    A new ingest of any source — or any edit to the corrections file, or a
-    load of recovered grants — produces a fresh prefix, so old checkpoints
-    can never silently be reused against new data. (Correction rows and
-    recovered grants sort into the deterministic ORDER BY and shift integer
-    row positions, which chunk checkpoints key on; resuming old chunks
-    against a shifted dataframe would silently produce wrong matches.)
-
-    ``recovered`` is ``recovered_digest``'s answer, read once by the run
-    and stamped on its build, so the prefix and the build name the same
-    rows. ``versions`` is the run's one read of the source versions
-    (``_source_versions``), the read the ``_current`` relations are
-    stamped from, so the prefix and the stamps name the same drop; read
-    here when the caller has none.
-
-    Resolves the latest successful (status='success') ingest_run per
-    logical_name from datamart_meta.ingest_runs. Raises if any source has
-    no successful run on record.
-    """
-    versions = _source_versions(connection) if versions is None else versions
-    # Nested rather than flat (`pg_X__bf_Y`) so the prefix is browseable
-    # with `aws s3 ls`: each level narrows scope, and a single source
-    # version's chunks can be `aws s3 rm --recursive`'d in one shot.
-    return (
-        f"{base_prefix}/"
-        f"pg_{versions['irs_990pf_grants']}/"
-        f"bf_{versions['irs_990_basic_fields']}/"
-        f"bfpf_{versions['irs_990pf_basic_fields']}/"
-        f"bmf_{versions['irs_eo_bmf']}/"
-        f"corr_{_corrections_content_hash()}/"
-        f"rec_{recovered['policy_version']}_{recovered['digest']}/"
-        f"shape_v{MATCHING_INPUT_SHAPE_VERSION}"
-    )
-
-
 def _source_versions(connection) -> dict[str, str]:
     """The source_version of the latest successful ingest_run of each
-    matching input (``_MATCHING_INPUT_LOGICAL_NAMES``): what the checkpoint
-    prefix is keyed on and what a rebuild stamps on the ``_current``
-    relations. Raises if any source has no successful run on record."""
+    matching input (``_MATCHING_INPUT_LOGICAL_NAMES``): what a rebuild
+    stamps on the ``_current`` relations. Raises if any source has no successful run on record."""
     rows = connection.execute(
         text("""
             SELECT DISTINCT ON (logical_name) logical_name, source_version
@@ -1104,14 +1061,12 @@ def _source_versions(connection) -> dict[str, str]:
 
 # A run that rebuilds the ``_current`` relations has the builder write on
 # each of them (in its stamp, in the transaction that builds it) the source
-# versions and the input shape the checkpoint prefix is keyed on, from the one read
-# of the versions the prefix is resolved from: a relation carries the stamp
-# only when it is complete, and the stamp and the prefix cannot disagree.
-# ``--skip-rebuild`` takes the relations that carry the stamp the prefix
-# names now and rebuilds the rest: without that, chunks computed on
-# relations built from an older drop, or under older dedup rules, would be
-# written under a newer prefix, and a later run would resume them against
-# shifted rows. A relation rebuilt anywhere else (``sources refresh``, the
+# versions and the input shape, from the run's one read of the versions: a
+# relation carries the stamp only when it is complete.
+# ``--skip-rebuild`` takes the relations that carry the stamp of the
+# versions and shape of now and rebuilds the rest: without that, a run
+# would match relations built from an older drop, or under older dedup
+# rules, and its record would name the newer one. A relation rebuilt anywhere else (``sources refresh``, the
 # current_grants CLI) carries the builder's stamp without these keys, so
 # the next run rebuilds it. A stamp is a catalog read, where comparing the relations
 # with staging (``stale_basic_fields_current``) scans every row of both.
@@ -1157,94 +1112,69 @@ def after_current_build(connection, table: str, recovered_policy: str) -> None:
         create_or_replace_views(connection, recovered_policy=recovered_policy)
 
 
-# Filenames the chunk loop writes/reads. Used by the resume listing to
-# distinguish chunk parquets from any other objects that might land at the
-# same S3 prefix (none today, but cheap insurance).
-_CHUNK_FILENAME_RE = re.compile(r"chunk_(\d+)\.parquet$")
+# --- The saved scores ---
+#
+# Scoring is one step of minutes, so a run keeps one file of it, written when
+# every pair is scored: a run that fails after it (the write phase, the
+# database) starts again at the ranking. The file's name is a fingerprint of
+# what the scores are a function of (the rows themselves in their order, the
+# rules, the code that scores them and RapidFuzz's version), so a file is
+# found only by a run that would score the same: no source version,
+# corrections hash or hand-bumped number stands in for them. A patch of the
+# sources under the same release changes the name, and so does any edit of
+# the scoring functions, a comment included: scoring again takes minutes.
+
+SCORES_PREFIX = "grant_matching_scores"
+# The columns of a prepared frame the scores are a function of.
+_SCORED_COLUMNS = ['clean_zip', 'full_name', 'compare_name', 'compare_addr', 'compare_state']
 
 
-def _list_existing_chunk_indices(s3_bucket: str, s3_prefix: str) -> set[int]:
-    """One paginated S3 LIST replaces N per-chunk HEAD requests.
-
-    Returns the set of chunk indices for which ``chunk_<idx>.parquet`` already
-    exists at ``s3://<bucket>/<prefix>/``. At chunk_size=50K with ~13K chunks
-    that's a 13K → ~13 round-trip reduction.
-
-    ``Delimiter='/'`` scopes the listing to the immediate level, so chunks
-    inside ``_test_limit_<N>/`` subdirectories don't accidentally show up
-    when running without --limit.
-    """
-    s3 = boto3.client("s3")
-    paginator = s3.get_paginator("list_objects_v2")
-    list_prefix = s3_prefix.rstrip("/") + "/"
-    found: set[int] = set()
-    for page in paginator.paginate(Bucket=s3_bucket, Prefix=list_prefix, Delimiter="/"):
-        for obj in page.get("Contents", ()):
-            m = _CHUNK_FILENAME_RE.search(obj["Key"])
-            if m:
-                found.add(int(m.group(1)))
-    return found
+def _scoring_code() -> str:
+    """The source of every function of this module a pair's scores go
+    through once the rows are cleaned, and the version of the library that
+    compares the strings. ``tests/test_score_blocks.py`` fails when the
+    scorer calls one that is not listed."""
+    functions = [score_blocks, _score_batch, _zip_block_pairs, _name_block_pairs, _blocks, _batches, _name_floor,
+                 _similarity, _shared_codes, _equal, _text, filter_match_rules]
+    return "\n".join([rapidfuzz.__version__, *map(inspect.getsource, functions)])
 
 
-# ``pqc.write_dataframe`` stamps this metadata key with a JSON array of
-# column names that were JSON-encoded on write (because they held
-# dict/list/tuple values). Kept in sync with the writer so the read path
-# below decodes them back on read.
-_VDL_JSON_COLS_KEY = b"vdl_json_columns"
+def scores_fingerprint(universe_df: pd.DataFrame, grants_df: pd.DataFrame, rules: dict) -> str:
+    """What the scores of two prepared frames depend on, as 16 characters:
+    the scored columns of every row, in order (the scores name rows by
+    position), the rules that kept them and the code that scores them."""
+    digest = hashlib.sha256(json.dumps([_scoring_code(), rules], sort_keys=True).encode())
+    for df in (universe_df, grants_df):
+        digest.update(str(len(df)).encode())
+        for column in _SCORED_COLUMNS:
+            values = df[column].astype(object)
+            values = values.where(values.notna(), None)
+            digest.update(pd.util.hash_pandas_object(values, index=False).to_numpy().tobytes())
+    return digest.hexdigest()[:16]
 
 
-def _fast_read_chunk(s3_client, bucket: str, key: str) -> pd.DataFrame:
-    """Direct boto3 → BytesIO → pyarrow.
-
-    The serial-write side (``pqc.write_dataframe``) goes through the same
-    path; this is the parallel read complement. Direct boto3 with a sized
-    connection pool measured ~10× faster than going through fsspec/s3fs
-    on the resume hot path (~7s/chunk in parallel vs ~80ms/chunk serially
-    via fsspec at 32+ workers).
-
-    Decodes JSON columns flagged in the file's ``vdl_json_columns`` schema
-    metadata back to dict/list/tuple. For grant_matching's chunks today
-    that list is empty, so the decode loop is a no-op — but the contract
-    is kept in case future writes start using JSON columns.
-    """
-    body = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    table = pq.read_table(io.BytesIO(body))
-    meta = table.schema.metadata or {}
-    json_cols = set(json.loads(meta.get(_VDL_JSON_COLS_KEY) or b"[]"))
-    df = table.to_pandas()
-    for col in json_cols & set(df.columns):
-        df[col] = df[col].map(_pqc_decode_json)
-    return df
+def _read_scores(bucket: str, key: str) -> tuple[pd.DataFrame, dict] | None:
+    """The saved scores at ``key`` and the lineage they were saved with, or
+    None when there are none. A file that cannot be read is logged and
+    taken for none: scoring again gives the same scores, in minutes."""
+    try:
+        body = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
+        table = pq.read_table(io.BytesIO(body))
+    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError, OSError, pa.ArrowException) as err:
+        code = err.response["Error"]["Code"] if isinstance(err, botocore.exceptions.ClientError) else None
+        if code not in ("NoSuchKey", "404"):
+            logger.warning("The scores at s3://%s/%s could not be read: scoring again", bucket, key, exc_info=True)
+        return None
+    return table.to_pandas(), json.loads((table.schema.metadata or {}).get(b"vdl_lineage", b"{}"))
 
 
-def _read_chunks_parallel(
-    s3_bucket: str,
-    indexed_keys: list[tuple[int, str]],
-    max_workers: int,
-) -> dict[int, pd.DataFrame]:
-    """Parallel S3 GETs via ThreadPoolExecutor — pure I/O, GIL-friendly.
-
-    Returns ``{chunk_idx: df}`` so the caller can preserve order downstream.
-    Reads happen out-of-order; reordering is the caller's job.
-    """
-    out: dict[int, pd.DataFrame] = {}
-    if not indexed_keys:
-        return out
-    # Pool is sized to comfortably hold all worker connections in flight.
-    # boto3's default is 10 — far below the worker count we want for resume.
-    s3 = boto3.client(
-        "s3",
-        config=botocore.config.Config(max_pool_connections=max_workers + 16),
-    )
-    with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futures = {
-            ex.submit(_fast_read_chunk, s3, s3_bucket, key): idx
-            for idx, key in indexed_keys
-        }
-        for fut in tqdm(cf.as_completed(futures), total=len(futures), desc="Resuming"):
-            idx = futures[fut]
-            out[idx] = fut.result()
-    return out
+def _save_scores(features: pd.DataFrame, uri: str, lineage: dict) -> None:
+    """Keep the scores for a restart. A run does not need the file it
+    writes, so a failed upload is logged and the run goes on."""
+    try:
+        pqc.write_dataframe(features, uri, lineage=lineage)
+    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError, OSError):
+        logger.warning("The scores were not saved to %s: a restart would score again", uri, exc_info=True)
 
 
 # --- 2. CLEANING FUNCTIONS ---
@@ -1364,8 +1294,12 @@ def prepare(df: pd.DataFrame, addresses: bool = True) -> pd.DataFrame:
 
 def add_compare_addr(df: pd.DataFrame) -> pd.DataFrame:
     """``compare_addr``, the address as one normalized string, added in
-    place. (``apply`` over no rows gives a frame, not a column.)"""
-    df['compare_addr'] = df.apply(create_clean_address, axis=1) if len(df) else ""
+    place."""
+    # Plain dicts: a Series per row, as apply makes them, costs more than the cleaning.
+    parts = ['address1_key', 'address2_key', 'addresscity_key', 'addressstate_key']
+    df['compare_addr'] = pd.Series(
+        [create_clean_address(dict(zip(parts, row))) for row in zip(*(df[part] for part in parts))],
+        index=df.index, dtype=object)
     return df
 
 
@@ -1417,11 +1351,12 @@ def filter_match_rules(
     return features_df[keep]
 
 
-# The two threshold sets passed to filter_match_rules. Chunk-stage is
-# looser so checkpointed chunks survive a later tightening of the final
-# rules; final-stage decides matches.
-# corrections_preflight imports both — change thresholds here, never inline,
-# so the preflight can't drift from the real matcher.
+# The two threshold sets passed to filter_match_rules. The final rules
+# decide matches, and are the only ones a run applies. The looser set is
+# what a slice keeps by default (score_slice), so a proof or the scout sees
+# the pairs the final rules only just refuse; a run's chunks were stored
+# under it until December 2026, hence its name.
+# Change thresholds here, never inline, so no reader drifts from the run.
 CHUNK_FILTER_RULES = dict(
     near_perfect_name_name_min=0.95,
     near_perfect_name_addr_min=0.35,
@@ -1632,7 +1567,7 @@ def guard_government_names(
 
     ``matches`` is a filter_match_rules survivor frame; the two index
     columns hold the grant and universe frames' index *labels*
-    (recordlinkage pairs carry labels, which equal positions in the full run
+    (the scorer's pairs carry labels, which equal positions in the full run
     but not in a slice), and the two Series are those frames' full_name
     columns. Pure and order-preserving; call it before winner resolution so
     a tuple whose best-scoring pair is refused still falls to an exact-name
@@ -1662,9 +1597,9 @@ def universe_sql(relations: Relations = Relations(), limit_clause: str = "") -> 
 
     Explicit ORDER BY (redundant with the views' own ORDER BY, but
     contractual): row order MUST be deterministic across runs because
-    chunk checkpoints reference DataFrame rows by integer position.
-    If row order shifts between runs, resumed chunks would point at
-    the wrong rows and produce silently-incorrect matches.
+    complete ranking ties resolve by it, and the saved scores name rows
+    by position (their fingerprint covers the order, so a shift costs a
+    scoring, never a wrong match).
     The filer universe is 990 + 990-PF filers + correction rows, each
     arm tagged with a `source` column that rides through matching into
     privategrants_w_recipients as match_source.
@@ -1749,8 +1684,10 @@ ALIAS_SOURCES = ("eo_bmf",)
 
 
 def candidate_pairs(universe_df: pd.DataFrame, grants_df: pd.DataFrame) -> pd.MultiIndex:
-    """The pairs to score. Two blocking passes, unioned by indexer.index():
-      1. exact zip — the primary block (~1B pairs)
+    """The candidate pairs, listed: for a slice, the proofs, and the tests
+    that hold ``score_blocks`` to it. A run never lists them
+    (``score_blocks``). Two blocking passes, unioned:
+      1. exact zip — the primary block (2.3B pairs in October 2026)
       2. exact full_name — cross-zip candidates for recipients listed at a
          different address than the filer's header (e.g. Gates Trust →
          Gates Foundation, zip 98109 vs 98102). Measured at ~681K pairs
@@ -1813,36 +1750,226 @@ def _blocked_pairs(universe_df: pd.DataFrame, grants_df: pd.DataFrame, keys: lis
                                      names=[universe_df.index.name, grants_df.index.name])
 
 
+def _text(column: pd.Series) -> np.ndarray:
+    return column.astype(object).where(column.notna(), '').to_numpy()
+
+
+def _similarity(left: np.ndarray, right: np.ndarray, scorer) -> np.ndarray:
+    """``scorer``'s normalized similarity of each (left, right), in [0, 1].
+    Two empty strings score 0, not RapidFuzz's 1: two rows without an
+    address do not have the same address. At 1 the address tiers would
+    accept every pair of rows that share a name and have no address,
+    whatever their states."""
+    if not len(left):
+        return np.empty(0)
+    scores = cpdist(left, right, scorer=scorer.normalized_similarity, dtype=np.float64)
+    scores[(left == '') & (right == '')] = 0.0
+    return scores
+
+
+def _shared_codes(left: pd.Series, right: pd.Series) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Integer codes of two columns' values, shared between them so that
+    equal codes mean equal values, -1 where missing; and the values."""
+    codes, values = pd.factorize(pd.concat([left.astype(object), right.astype(object)], ignore_index=True),
+                                 use_na_sentinel=True)
+    return codes[:len(left)], codes[len(left):], np.asarray(values, dtype=object)
+
+
+def _equal(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Equal codes, neither missing, as the 0 or 1 of an exact score."""
+    return ((left == right) & (left >= 0)).astype(np.int64)
+
+
 def pair_scores(pairs: pd.MultiIndex, universe_df: pd.DataFrame, grants_df: pd.DataFrame) -> pd.DataFrame:
-    """The four scores of each pair (``SCORE_COLS``), indexed by the pair."""
-    compare = recordlinkage.Compare()
-    # compare.exact('clean_year', 'clean_year', label='year_score')
-    compare.exact('clean_zip', 'clean_zip', label='zip_score')
-    compare.string('compare_name', 'compare_name', method='jarowinkler', label='name_score')
-    compare.string('compare_addr', 'compare_addr', method='levenshtein', label='addr_score')
-    # State equality gates the cross-zip exact-name match tier.
-    compare.exact('compare_state', 'compare_state', label='state_score')
-    compare.exact('full_name', 'full_name', label='same_name')
-    features = compare.compute(pairs, universe_df, grants_df)
+    """The four scores of each pair (``SCORE_COLS``), indexed by the pair,
+    whatever its scores: for a caller that has its pairs. A run goes
+    through ``score_blocks``, which scores the same pairs the same way and
+    keeps the ones its rules accept."""
+    u = _positions(universe_df.index, pairs.get_level_values(0))
+    g = _positions(grants_df.index, pairs.get_level_values(1))
+    u_full, g_full = universe_df['full_name'].to_numpy()[u], grants_df['full_name'].to_numpy()[g]
+    name = _similarity(_text(universe_df['compare_name'])[u], _text(grants_df['compare_name'])[g], JaroWinkler)
     # The same cleaned name is the same name, unless it is no name at all
     # (a name with no letter or digit cleans to ''). Any other pair keeps
     # the score of its normalized names.
-    named = grants_df['full_name'].reindex(features.index.get_level_values(1)).to_numpy() != ""
-    features['name_score'] = features['name_score'].where(~((features['same_name'] == 1) & named), 1.0)
-    return features[SCORE_COLS]
+    name[(u_full == g_full) & (g_full != '')] = 1.0
+    u_zip, g_zip, _ = _shared_codes(universe_df['clean_zip'], grants_df['clean_zip'])
+    u_state, g_state, _ = _shared_codes(universe_df['compare_state'], grants_df['compare_state'])
+    return pd.DataFrame({
+        'zip_score': _equal(u_zip[u], g_zip[g]),
+        'name_score': name,
+        'addr_score': _similarity(_text(universe_df['compare_addr'])[u], _text(grants_df['compare_addr'])[g],
+                                  Levenshtein),
+        # State equality gates the cross-zip exact-name match tier.
+        'state_score': _equal(u_state[u], g_state[g]),
+    }, index=pairs)[SCORE_COLS]
 
 
 def score_pairs(pairs: pd.MultiIndex, universe_df: pd.DataFrame, grants_df: pd.DataFrame,
                 chunk_rules: bool = True) -> pd.DataFrame:
     """The scores of ``pairs``, with the pair's two positions as the
-    columns ``INDEX_COLS``; those that pass the chunk-stage rules, or all
-    of them."""
+    columns ``INDEX_COLS``; those that pass ``CHUNK_FILTER_RULES``, or all
+    of them. The proofs score their slices with it."""
     features = pair_scores(pairs, universe_df, grants_df)
     if chunk_rules:
-        # Keep chunk checkpoints generous so reruns can still tighten final rules later.
         features = filter_match_rules(features_df=features, **CHUNK_FILTER_RULES)
     features.index = features.index.set_names(INDEX_COLS)
     return features.reset_index()
+
+
+# --- A run's scores: name first, one block at a time ---
+#
+# No rule accepts a pair below its name floor (0.70 in the final rules), and
+# about 2 pairs in 100 of a zip reach it. So a block's names are compared
+# first, each distinct name once, by compiled code that gives up on a pair
+# as soon as it cannot reach the floor, and addresses are compared only for
+# the pairs that did. The pairs are never listed: up to December 2026 a run
+# built, sorted and held all 2.3 billion (48 minutes, 256 GB), then scored
+# the name and the address of each through one Python call per pair.
+
+# The most (universe row, grant tuple) cells one name matrix may hold: 80 MB
+# of scores. A larger block is cut by its grant tuples.
+_MAX_CELLS = 10_000_000
+# The cells one task of a worker covers, so that the tasks take about as long.
+_BATCH_CELLS = 20_000_000
+# The frames' columns as arrays, set before the pool forks so that the
+# workers inherit them (copy-on-write) and nothing is pickled per task.
+_SCORING: dict = {}
+
+
+def _name_floor(rules: dict) -> float:
+    """The lowest name score any tier of ``rules`` accepts."""
+    return min(value for rule, value in rules.items() if rule.endswith('_name_min') and value is not None)
+
+
+def _blocks(u_codes: np.ndarray, g_codes: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The blocks two key columns make: the row positions of each side
+    sorted by key, and one line per block (start and end in either), cut so
+    that none passes ``_MAX_CELLS``."""
+    u_order, g_order = np.argsort(u_codes, kind='stable'), np.argsort(g_codes, kind='stable')
+    u_sorted, g_sorted = u_codes[u_order], g_codes[g_order]
+    keys = np.intersect1d(u_sorted, g_sorted)
+    keys = keys[keys >= 0]
+    lines = np.column_stack([np.searchsorted(u_sorted, keys), np.searchsorted(u_sorted, keys, 'right'),
+                             np.searchsorted(g_sorted, keys), np.searchsorted(g_sorted, keys, 'right')])
+    large = (lines[:, 1] - lines[:, 0]) * (lines[:, 3] - lines[:, 2]) > _MAX_CELLS
+    cut = [(u0, u1, start, min(start + step, g1))
+           for u0, u1, g0, g1 in lines[large].tolist()
+           for step in [max(1, _MAX_CELLS // (u1 - u0))]
+           for start in range(g0, g1, step)]
+    if cut:
+        lines = np.concatenate([lines[~large], np.array(cut, dtype=lines.dtype)])
+    return u_order, g_order, lines
+
+
+def _batches(kind: str, lines: np.ndarray) -> list[tuple[str, np.ndarray]]:
+    """The blocks in tasks of about ``_BATCH_CELLS`` each."""
+    if not len(lines):
+        return []
+    cells = np.cumsum((lines[:, 1] - lines[:, 0]) * (lines[:, 3] - lines[:, 2]))
+    edges = np.flatnonzero(np.diff(cells // _BATCH_CELLS)) + 1
+    return [(kind, part) for part in np.split(lines, edges)]
+
+
+def _zip_block_pairs(line) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The pairs of one zip block whose names reach the floor, and their
+    name scores, less the pairs with the same cleaned name: those are the
+    name blocks'."""
+    st = _SCORING
+    u0, u1, g0, g1 = line
+    u, g = st['zip_u'][u0:u1], st['zip_g'][g0:g1]
+    u_names, u_of = np.unique(st['name_u'][u], return_inverse=True)
+    g_names, g_of = np.unique(st['name_g'][g], return_inverse=True)
+    # A little under the floor: the rules decide at the threshold, not the
+    # cutoff. Not by less: RapidFuzz 3.14 drops the pairs at 0.60, 0.80 and
+    # 0.85 exactly when the cutoff is 1e-9 under them (it seems to round it
+    # to 32 bits).
+    scores = cdist(st['names'][u_names], st['names'][g_names], scorer=JaroWinkler.normalized_similarity,
+                   score_cutoff=st['floor'] - 1e-6, dtype=np.float64)
+    scores = scores[u_of][:, g_of]
+    rows, columns = np.nonzero(scores)
+    u, g, name = u[rows], g[columns], scores[rows, columns]
+    other = (st['full_u'][u] != st['full_g'][g]) | (st['full_u'][u] < 0)
+    return u[other], g[other], name[other]
+
+
+def _name_block_pairs(lines: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every pair of the blocks on the cleaned name, scored 1 on it; or, for
+    the rows whose name cleans to '', on the normalized names."""
+    st = _SCORING
+    n_u, n_g = lines[:, 1] - lines[:, 0], lines[:, 3] - lines[:, 2]
+    cells = n_u * n_g
+    block = np.repeat(np.arange(len(lines)), cells)
+    cell = np.arange(cells.sum()) - np.repeat(np.cumsum(cells) - cells, cells)
+    u = st['by_name_u'][lines[block, 0] + cell // n_g[block]]
+    g = st['by_name_g'][lines[block, 2] + cell % n_g[block]]
+    name = np.ones(len(u))
+    nameless = st['full_g'][g] == st['no_name']
+    if nameless.any():
+        name[nameless] = _similarity(st['names'][st['name_u'][u[nameless]]], st['names'][st['name_g'][g[nameless]]],
+                                     JaroWinkler)
+    return u, g, name
+
+
+def _score_batch(batch: tuple[str, np.ndarray]) -> pd.DataFrame:
+    """One task: the pairs of its blocks that the rules accept, scored."""
+    st = _SCORING
+    kind, lines = batch
+    if kind == 'zip':
+        u, g, name = (np.concatenate(part) for part in zip(*map(_zip_block_pairs, lines.tolist())))
+    else:
+        u, g, name = _name_block_pairs(lines)
+    scored = pd.DataFrame({
+        INDEX_COLS[0]: u,
+        INDEX_COLS[1]: g,
+        'zip_score': _equal(st['clean_zip_u'][u], st['clean_zip_g'][g]),
+        'name_score': name,
+        'addr_score': _similarity(st['addr_u'][u], st['addr_g'][g], Levenshtein),
+        'state_score': _equal(st['state_u'][u], st['state_g'][g]),
+    })
+    return filter_match_rules(features_df=scored, **st['rules'])
+
+
+def score_blocks(universe_df: pd.DataFrame, grants_df: pd.DataFrame, rules: dict, workers: int = 1) -> pd.DataFrame:
+    """The scores of every candidate pair ``rules`` accepts: the pairs of
+    ``candidate_pairs`` (the same zip, for rows with an address; the same
+    cleaned name, anywhere), the scores of ``pair_scores``, sorted by the
+    pair (the stable tie-break in ``resolve_matches`` depends on that
+    order), with the pair's index labels as the columns ``INDEX_COLS``.
+    ``workers`` processes share the blocks."""
+    zip_u, zip_g = (df['clean_zip'].astype(object).where(df['compare_addr'] != "") for df in (universe_df, grants_df))
+    full_u, full_g, full_names = _shared_codes(universe_df['full_name'], grants_df['full_name'])
+    name_u, name_g, names = _shared_codes(universe_df['compare_name'].fillna(''), grants_df['compare_name'].fillna(''))
+    clean_zip_u, clean_zip_g, _ = _shared_codes(universe_df['clean_zip'], grants_df['clean_zip'])
+    state_u, state_g, _ = _shared_codes(universe_df['compare_state'], grants_df['compare_state'])
+    zip_order_u, zip_order_g, zip_lines = _blocks(*_shared_codes(zip_u, zip_g)[:2])
+    name_order_u, name_order_g, name_lines = _blocks(full_u, full_g)
+    nameless = np.flatnonzero(full_names == '')
+    batches = _batches('zip', zip_lines) + _batches('name', name_lines)
+    _SCORING.update(
+        rules=rules, floor=_name_floor(rules), names=names, name_u=name_u, name_g=name_g, full_u=full_u, full_g=full_g,
+        no_name=nameless[0] if len(nameless) else -2, zip_u=zip_order_u, zip_g=zip_order_g,
+        by_name_u=name_order_u, by_name_g=name_order_g, clean_zip_u=clean_zip_u, clean_zip_g=clean_zip_g,
+        state_u=state_u, state_g=state_g, addr_u=_text(universe_df['compare_addr']), addr_g=_text(grants_df['compare_addr']))
+    try:
+        progress = partial(tqdm, total=len(batches), desc="Scoring", disable=len(batches) < 10)
+        if workers > 1 and len(batches) > 1:
+            with cf.ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as pool:
+                parts = list(progress(pool.map(_score_batch, batches)))
+        else:
+            parts = list(progress(map(_score_batch, batches)))
+    finally:
+        _SCORING.clear()
+    if not parts:
+        return pd.DataFrame({column: pd.Series(dtype='int64' if column not in ('name_score', 'addr_score') else 'float64')
+                             for column in INDEX_COLS + SCORE_COLS})
+    features = pd.concat(parts, ignore_index=True)
+    del parts
+    pair = features[INDEX_COLS[0]].to_numpy() * len(grants_df) + features[INDEX_COLS[1]].to_numpy()
+    features = features.iloc[np.argsort(pair)].reset_index(drop=True)
+    for column, df in zip(INDEX_COLS, (universe_df, grants_df)):
+        features[column] = df.index.to_numpy()[features[column].to_numpy()]
+    return features
 
 
 def _by_address(features: pd.DataFrame) -> pd.Series:
@@ -1916,8 +2043,7 @@ def _place(value: str) -> str:
     """A city, or an address line, as the address score writes it
     (``create_clean_address``): upper case, the USPS abbreviations (FORT is
     FT, MOUNT is MT), punctuation dropped, single spaces."""
-    value = ADDRESS_PATTERN.sub(lambda m: USPS_MAP[m.group().upper().replace('.', '')], value.upper())
-    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', '', value)).strip()
+    return clean_address(value)
 
 
 def _state(value: str) -> str:
@@ -2135,8 +2261,8 @@ def resolve_matches(features: pd.DataFrame, universe_df: pd.DataFrame, grants_df
        wins: "friends of the springfield public library" (0.93), not a
        filing named "springfield public library foundation" (0.74);
     6. then 2*name_score + addr_score;
-    7. then the order of the pairs: the sort is stable, and chunks
-       concatenate in index order.
+    7. then the order of the pairs: the sort is stable, and the scores
+       come sorted by the pair.
 
     Under "weighted", step 6 alone decides, as it did in every run up to
     2026-10-27.
@@ -2204,7 +2330,7 @@ def resolve_matches(features: pd.DataFrame, universe_df: pd.DataFrame, grants_df
         matches['_exact_preferred'] = exact & ~matches[INDEX_COLS[0]].map(sources).isin(ALIAS_SOURCES)
         matches['_named'] = exact.to_numpy() | _names_held(matches, universe_df, grants_df, positions)
     # Stable sorting so complete ranking ties resolve by input
-    # order (which is deterministic: chunks concat in index order). Matters
+    # order (which is deterministic: the scores are sorted by the pair). Matters
     # more now that correction rows can tie with organic universe rows for
     # the same recipient tuple.
     matches = matches.sort_values(_ORDERS[ranking], ascending=False, kind='mergesort')
@@ -2360,24 +2486,27 @@ def all_matches(features: pd.DataFrame, universe_df: pd.DataFrame, grants_df: pd
     return matches
 
 
-def score_slice(universe_slice: pd.DataFrame, grants_slice: pd.DataFrame, chunk_rules: bool = True) -> pd.DataFrame:
-    """Blocking and the scores on a slice that fits in memory, without
-    chunks or checkpoints. The frames are copied, so a slice of a larger
-    frame is left as it was; ``compare_addr`` is added here when the frame
-    was prepared without it."""
+def score_slice(universe_slice: pd.DataFrame, grants_slice: pd.DataFrame,
+                rules: dict | None = CHUNK_FILTER_RULES) -> pd.DataFrame:
+    """Blocking and the scores on a slice: the pairs ``rules`` accept, or
+    with None every candidate pair, whatever its scores. The frames are
+    copied, so a slice of a larger frame is left as it was;
+    ``compare_addr`` is added here when the frame was prepared without it."""
     u = universe_slice.copy()
     g = grants_slice.copy()
     for df in (u, g):
         if 'compare_addr' not in df:
             add_compare_addr(df)
+    if rules is not None:
+        return score_blocks(u, g, rules)
     pairs = candidate_pairs(u, g)
     logger.info(f"slice candidate pairs: {len(pairs):,}")
-    return score_pairs(pairs, u, g, chunk_rules=chunk_rules)
+    return score_pairs(pairs, u, g, chunk_rules=False)
 
 
 def match_slice(universe_slice: pd.DataFrame, grants_slice: pd.DataFrame,
                 ranking: str = RANKING) -> pd.DataFrame:
-    """A run on a slice: block, score, the two stages of rules, the winner
+    """A run on a slice: block, score, the final rules, the winner
     of each grant tuple, the name-only tier. One row per matched grant
     tuple, as ``all_matches`` gives them.
 
@@ -2386,7 +2515,8 @@ def match_slice(universe_slice: pd.DataFrame, grants_slice: pd.DataFrame,
     every universe row that can block with them (``corrections_preflight``
     has the argument in full).
     """
-    return all_matches(score_slice(universe_slice, grants_slice), universe_slice, grants_slice, ranking=ranking)
+    return all_matches(score_slice(universe_slice, grants_slice, FINAL_FILTER_RULES), universe_slice, grants_slice,
+                       ranking=ranking)
 
 
 def matched_tuples(universe_df: pd.DataFrame, grants_df: pd.DataFrame, matches: pd.DataFrame) -> pd.DataFrame:
@@ -2537,7 +2667,7 @@ def _write_outputs(full_data_df: pd.DataFrame, commit_between_outputs: bool = Fa
     leaves a new ``privategrants_w_recipients`` next to a stale
     ``unioned_grants``, the build row failed with the new table's count
     (``_record_privategrants_w_recipients``), until the matcher is rerun
-    (``--skip-rebuild``: the chunks are resumed from S3). Off by default.
+    (``--skip-rebuild``: the scored pairs are taken from S3). Off by default.
     """
     relations = Relations()
     with get_session(config=datamart_config()) as session:
@@ -2556,11 +2686,8 @@ def _write_outputs(full_data_df: pd.DataFrame, commit_between_outputs: bool = Fa
 
 
 def match_records(
-    chunk_size: int = 50000,
     s3_bucket: str = "givingtuesday-datamart",
-    s3_prefix: str | None = None,
-    resume_from_checkpoints: bool = True,
-    resume_workers: int = 32,
+    resume: bool = True,
     limit: int | None = None,
     recovered_policy: str | None = None,
     skip_rebuild: bool = False,
@@ -2568,19 +2695,15 @@ def match_records(
     ranking: str = RANKING,
     commit_between_outputs: bool = False,
 ):
-    """Run the recordlinkage grant-matching pipeline against gt_datamart.
+    """Run the grant-matching pipeline against gt_datamart.
 
-    ``s3_prefix`` defaults to a lineage-keyed path derived from the latest
-    successful ingest_runs of irs_990pf_grants + irs_990_basic_fields +
-    irs_990pf_basic_fields, plus the corrections CSV content hash, the
-    recovered grants' policy and digest, and the input shape version, e.g.
-    ``grant_matching_checkpoints/pg_2026_04_15/bf_2026_04_18/bfpf_2026_04_18/corr_1a2b3c4d/rec_v2_5e6f7a8b/shape_v3``.
-    This means
-    checkpoints can only be resumed against the exact source versions (and
-    corrections file, and recovered grants) that produced them —
-    re-ingesting a source, editing the corrections CSV or loading recovered
-    grants forces a clean recompute.
-    Pass an explicit string to override (e.g. for testing).
+    The scored pairs are saved as one file,
+    ``s3://<s3_bucket>/grant_matching_scores/<fingerprint>.parquet``, when
+    all are scored, and a run on the same rows takes them from there:
+    a restart after a failed write phase goes straight to the ranking. The
+    name is a fingerprint of the rows and the rules
+    (``scores_fingerprint``), so any change of either scores afresh.
+    ``resume=False`` ignores a saved file and writes it again.
 
     The recovered grants that take the place of the placeholder rows
     (``placeholder_recovery``) are those of the policy the view shows.
@@ -2588,19 +2711,16 @@ def match_records(
     the run stops before it rebuilds anything when there is no view and no
     policy, or when the view shows another policy than the one named.
 
-    ``limit`` (test-only): caps both view reads to the first N rows. Used
-    to validate the chunk write/read round-trip end-to-end without paying
-    for a full multi-hour run. When set, chunks are namespaced under a
-    ``_test_limit_<N>`` subdirectory so they can't be confused with
-    production chunks (the row positions differ between subsets and would
-    silently produce wrong matches if mixed). The output tables
+    ``limit`` (test-only): caps both view reads to the first N rows, to try
+    a run end to end without a full one. Its rows are not a full run's, so
+    neither is the fingerprint of its scores. The output tables
     ``public.privategrants_w_recipients`` and ``public.unioned_grants``
     are still rebuilt — small data while testing, restored to full data
     on the next non-limited run.
 
     ``ranking`` names the winner order (``RANKINGS``): "named_first" by
     default, "weighted" for the order of the runs up to 2026-10-27. It
-    acts after the checkpoints, so either one resumes the same chunks.
+    acts after the scores, so either one takes the same saved file.
 
     ``commit_between_outputs`` writes the two output tables in two
     transactions instead of one, ``privategrants_w_recipients`` committed
@@ -2611,7 +2731,9 @@ def match_records(
 
     Each run is recorded in ``datamart_meta.canonical_builds`` with
     ``build_kind='grant_matching'``, the ingest_run_ids of every staging
-    source at run time, the ranking (``source_runs -> 'matcher'``), and
+    source at run time, the ranking (``source_runs -> 'matcher'``), the
+    scores it ranked (``-> 'matcher_scores'``: their fingerprint and the
+    build that scored them, an earlier one when they were reused), and
     (on success) the row counts of
     ``public.privategrants_w_recipients`` and ``public.unioned_grants``.
     Consumers can join against ``datamart_meta.ingest_runs`` to detect
@@ -2634,17 +2756,14 @@ def match_records(
     # another ranking give other tables.
     source_runs["matcher"] = {"ranking": ranking}
     # So are the recovered grants; the run reads them once, after the
-    # rebuild, and stamps them on this row (``_stamp_recovered``).
+    # rebuild, and stamps them on this row (``_add_source_runs``).
     _insert_started_build(build_id, started_at, source_runs)
     logger.info(f"Starting grant matching build {build_id}")
 
     try:
         full_data_df, pg_rows, ug_rows = _do_match_records(
-            chunk_size=chunk_size,
             s3_bucket=s3_bucket,
-            s3_prefix=s3_prefix,
-            resume_from_checkpoints=resume_from_checkpoints,
-            resume_workers=resume_workers,
+            resume=resume,
             limit=limit,
             recovered_policy=recovered_policy,
             build_id=build_id,
@@ -2668,43 +2787,22 @@ def match_records(
     return full_data_df
 
 
-# What a chunk worker needs, set by the parent right before the pool forks
-# so the workers inherit it (copy-on-write): no pickling of the two frames
-# and the pair index per task.
-_POOL_STATE: dict = {}
-
-
-def _chunk_job(chunk_idx: int) -> tuple[int, pd.DataFrame]:
-    """One chunk in a worker: score it, write its checkpoint, return the rows.
-    The same three statements as the serial loop, so a chunk is written only
-    when fully computed and filtered, whichever path computed it."""
-    st = _POOL_STATE
-    start_idx = chunk_idx * st["chunk_size"]
-    end_idx = min(start_idx + st["chunk_size"], st["total_pairs"])
-    chunk = st["candidate_links"][start_idx:end_idx]
-    features = score_pairs(chunk, st["universe_df"], st["grants_df"])
-    pqc.write_dataframe(features, f"{st['uri_base']}/chunk_{chunk_idx:05d}.parquet")
-    return chunk_idx, features
-
-
 def _load_inputs(
-    s3_prefix: str | None,
     limit: int | None,
     recovered_policy: str | None,
     build_id: str | None,
     skip_rebuild: bool,
-) -> tuple[pd.DataFrame, pd.DataFrame, str]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """The run's database phases, each a transaction of its own: the
     bookkeeping, the rebuild of the ``_current`` relations (one transaction
     per relation, ``build_current_relations``), then the corrections, the
-    views and the two reads. Returns the universe, the grants and the
-    checkpoint prefix. Up to 2026-10-30 one transaction held all of it, so
+    views and the two reads. Returns the universe and the grants. Up to 2026-10-30 one transaction held all of it, so
     the old copies of the six relations were freed only when the reads
     ended (README, Storage).
     """
     # 1. The bookkeeping, before anything is rebuilt: the policy the view
     # shows (the rebuild drops the view, and with it what says which policy
-    # it showed), the source versions the checkpoint prefix is keyed on (a
+    # it showed), the source versions the relations are stamped with (a
     # source with no successful run stops the run here, not after an hour
     # of builds), and which relations carry their stamp.
     with get_session(config=datamart_config()) as session:
@@ -2736,20 +2834,20 @@ def _load_inputs(
             stamp_extra=_current_stamp(versions, build_id), built_by="grant_matching")
     # 3. The corrections, the views and the two reads, one transaction at
     # the builds' memory budget: the TRUNCATE's lock holds the correction
-    # rows the prefix's hash names until the universe read has them, as
+    # rows the build's hash names until the universe read has them, as
     # the matcher's one transaction did.
     with get_session(config=datamart_config()) as session:
         connection = session.connection()
         apply_build_memory(connection)
-        # The relations read carry the stamp of the versions the prefix
-        # names, whichever path built them, and no source was ingested
+        # The relations read carry the stamp of the versions the run
+        # read, whichever path built them, and no source was ingested
         # since the versions were read: the per-relation commits hold no
         # lock on staging across the rebuild, where the one transaction did.
         stale = _unstamped_current_relations(connection, versions)
         if stale:
             raise RuntimeError(
                 f"{', '.join('public.' + t for t in stale)} do not carry the stamp of the source versions and "
-                "input shape the checkpoints are keyed on (rebuilt elsewhere during the run?); run again"
+                "input shape of this run (rebuilt elsewhere during the run?); run again"
             )
         if _source_versions(connection) != versions:
             raise RuntimeError(
@@ -2759,26 +2857,12 @@ def _load_inputs(
         _load_corrections(connection)
         create_or_replace_views(connection, recovered_policy=recovered_policy)
         # The recovered grants the run takes, read once: the build's
-        # source_runs and the checkpoint prefix name the same rows.
+        # source_runs name them.
         recovered = recovered_digest(connection, recovered_policy)
         if build_id is not None:
-            _stamp_recovered(build_id, recovered)
-        if s3_prefix is None:
-            s3_prefix = _resolve_checkpoint_prefix(connection, recovered, versions=versions)
-            logger.info(f"Resolved checkpoint prefix from lineage: {s3_prefix}")
-        else:
-            logger.info(f"Using caller-supplied checkpoint prefix: {s3_prefix}")
-
-        # Test mode: namespace chunks so they can't pollute production
-        # checkpoints. Row positions in a limited subset don't correspond
-        # to row positions in a full run — mixing the two would silently
-        # produce wrong matches.
+            _add_source_runs(build_id, {recovered_loader.TABLE: recovered})
         if limit is not None:
-            s3_prefix = f"{s3_prefix}/_test_limit_{int(limit)}"
-            logger.info(
-                f"limit={limit} (TEST MODE) — chunks namespaced under {s3_prefix}"
-            )
-
+            logger.info(f"limit={limit} (TEST MODE)")
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
 
         logger.info(
@@ -2789,15 +2873,12 @@ def _load_inputs(
         basic_fields_df = pd.read_sql_query(text(universe_sql(limit_clause=limit_clause)), connection)
         logger.info("Reading public.privategrants_unique_names_view")
         private_foundations_df = pd.read_sql_query(text(grants_sql(limit_clause=limit_clause)), connection)
-    return basic_fields_df, private_foundations_df, s3_prefix
+    return basic_fields_df, private_foundations_df
 
 
 def _do_match_records(
-    chunk_size: int,
     s3_bucket: str,
-    s3_prefix: str | None,
-    resume_from_checkpoints: bool,
-    resume_workers: int = 32,
+    resume: bool = True,
     limit: int | None = None,
     recovered_policy: str | None = None,
     build_id: str | None = None,
@@ -2814,128 +2895,38 @@ def _do_match_records(
     """
     logger.info("Preparing data...")
     # 1. LOAD DATA
-    basic_fields_df, private_foundations_df, s3_prefix = _load_inputs(
-        s3_prefix, limit, recovered_policy, build_id, skip_rebuild)
+    basic_fields_df, private_foundations_df = _load_inputs(
+        limit, recovered_policy, build_id, skip_rebuild)
 
     # --- 3. APPLY CLEANING ---
     logger.info("Cleaning zip codes, names and addresses...")
     prepare(basic_fields_df)
     prepare(private_foundations_df)
 
-    # --- 5. EXECUTE BLOCKING ---
-    logger.info("Indexing...")
-    candidate_links = candidate_pairs(basic_fields_df, private_foundations_df)
-    logger.info(f"Found {len(candidate_links)} pairs to compare.")
-
-    # Chunked Compute
-    logger.info("Chunking candidate links...")
-    total_pairs = len(candidate_links)
-    total_chunks = (total_pairs + chunk_size - 1) // chunk_size if total_pairs else 0
-    logger.info(f"Found {total_chunks} chunks to compute.")
-
-    checkpoint_uri_base = f"s3://{s3_bucket}/{s3_prefix}"
-    logger.info(f"Using checkpoint directory: {checkpoint_uri_base}")
-
-    # The candidate_links MultiIndex's level positions ARE the row positions
-    # in basic_fields_df / private_foundations_df we need to merge back to
-    # later. ``pqc.write_dataframe`` calls
-    # ``pa.Table.from_pandas(df, preserve_index=False)`` — i.e. it silently
-    # drops any index on write. So if we wrote chunks with the MultiIndex
-    # intact, the row-position info would be permanently lost on a resumed
-    # run (chunks come back with a meaningless RangeIndex). Materialize the
-    # MultiIndex as named columns BEFORE every write, and use those columns
-    # directly in post-processing — no reset_index / rename gymnastics.
-
-    # --- Resume path: one S3 LIST + parallel GETs ---
-    # Replaces the previous N HEAD + N serial GET pattern. At chunk_size=50K
-    # with 13K chunks, this drops resume from ~30 minutes to ~1 minute.
-    if resume_from_checkpoints:
-        logger.info(f"Listing existing chunks under s3://{s3_bucket}/{s3_prefix}/ ...")
-        existing = _list_existing_chunk_indices(s3_bucket, s3_prefix)
-        in_range = sorted(idx for idx in existing if idx < total_chunks)
-        logger.info(
-            f"Found {len(in_range)}/{total_chunks} chunks already computed. "
-            f"Reading in parallel ({resume_workers} workers)..."
-        )
-        list_prefix = s3_prefix.rstrip("/") + "/"
-        resumed = _read_chunks_parallel(
-            s3_bucket,
-            [(idx, f"{list_prefix}chunk_{idx:05d}.parquet") for idx in in_range],
-            max_workers=resume_workers,
-        )
-        # Detect chunks that predate the index-preservation fix (no index
-        # columns on disk). Their row positions are unrecoverable; recompute.
-        bad_idxs = [idx for idx, df in resumed.items() if not set(INDEX_COLS).issubset(df.columns)]
-        if bad_idxs:
-            logger.warning(
-                f"{len(bad_idxs)} resumed chunks predate the index-preservation "
-                f"fix (missing {INDEX_COLS}); recomputing those."
-            )
-            for idx in bad_idxs:
-                del resumed[idx]
+    # --- 5. SCORE ---
+    # The final rules, not looser ones: a change of rule scores again, in
+    # minutes, where a stored score once saved hours.
+    fingerprint = scores_fingerprint(basic_fields_df, private_foundations_df, FINAL_FILTER_RULES)
+    scores_key = f"{SCORES_PREFIX}/{fingerprint}.parquet"
+    scores_uri = f"s3://{s3_bucket}/{scores_key}"
+    saved = _read_scores(s3_bucket, scores_key) if resume else None
+    scored_by = build_id
+    if saved is not None:
+        features, lineage = saved
+        scored_by = lineage.get("build_id")
+        logger.info(f"Taking the {len(features):,} scored pairs build {scored_by} saved for these rows: {scores_uri}")
     else:
-        resumed = {}
-
-    results: dict[int, pd.DataFrame] = dict(resumed)
-    to_compute = [idx for idx in range(total_chunks) if idx not in results]
-
-    # --- Compute path. recordlinkage's compute() is single-threaded, so the
-    # chunks are the unit of parallelism: ``workers`` processes forked from
-    # here (the frames and the pair index inherited copy-on-write), each
-    # scoring whole chunks and writing each one's checkpoint itself, so
-    # every written chunk is fully computed and filtered whichever path made
-    # it, and a resume reads them back the same way. Serial by default (one
-    # worker): a laptop's memory. On 2026-10-27 the serial loop ran 45,855
-    # chunks at 1.6 s each, eighteen hours, on one of an r6i.8xlarge's 32
-    # cores; each worker gradually copies the pages of the string objects
-    # it touches, a few GB each, so size ``workers`` to the box's memory.
-    if to_compute:
-        logger.info(f"Computing {len(to_compute)} new chunks with {workers} worker(s)...")
-    if workers > 1 and to_compute:
-        _POOL_STATE.update(chunk_size=chunk_size, total_pairs=total_pairs, candidate_links=candidate_links,
-                           universe_df=basic_fields_df, grants_df=private_foundations_df,
-                           uri_base=checkpoint_uri_base)
-        try:
-            with cf.ProcessPoolExecutor(max_workers=workers,
-                                        mp_context=multiprocessing.get_context("fork")) as pool:
-                for chunk_idx, features in tqdm(pool.map(_chunk_job, to_compute, chunksize=4),
-                                                total=len(to_compute), desc="Computing"):
-                    results[chunk_idx] = features
-        finally:
-            _POOL_STATE.clear()
-    else:
-        for chunk_idx in tqdm(to_compute, desc="Computing"):
-            start_idx = chunk_idx * chunk_size
-            end_idx = min(start_idx + chunk_size, total_pairs)
-            chunk = candidate_links[start_idx:end_idx]
-            # The (basic_fields_idx, privategrants_idx) MultiIndex comes back
-            # as regular columns so it survives the parquet round-trip.
-            features = score_pairs(chunk, basic_fields_df, private_foundations_df)
-
-            pqc.write_dataframe(features, f"{checkpoint_uri_base}/chunk_{chunk_idx:05d}.parquet")
-            results[chunk_idx] = features
-
-    logger.info(
-        f"Chunk processing complete: loaded {len(resumed)} from checkpoints, "
-        f"computed {len(to_compute)} new chunks."
-    )
-
-    if not results:
-        final_features = pd.DataFrame(columns=INDEX_COLS + SCORE_COLS)
-    else:
-        # Concat in chunk_idx order. Order doesn't strictly matter for
-        # correctness (the index columns carry row positions), but preserves
-        # determinism vs. the previous serial-loop behavior.
-        ordered = [results[idx] for idx in sorted(results.keys())]
-        final_features = pd.concat(ordered, ignore_index=True)
-    logger.info(f"Finished matching")
+        logger.info(f"Scoring {len(basic_fields_df):,} universe rows against {len(private_foundations_df):,} "
+                    f"grant tuples with {workers} worker(s)...")
+        features = score_blocks(basic_fields_df, private_foundations_df, FINAL_FILTER_RULES, workers=workers)
+        logger.info(f"Scored: {len(features):,} pairs pass the final rules. Saving them to {scores_uri}")
+        _save_scores(features, scores_uri, lineage={"build_id": build_id, "fingerprint": fingerprint})
+    if build_id is not None:
+        _add_source_runs(build_id, {"matcher_scores": {"fingerprint": fingerprint, "scored_by_build": scored_by}})
 
     # --- 7. FILTER ---
-    # The index columns are already regular columns on the features
-    # (materialized at chunk-write time), so no reset_index / rename
-    # gymnastics needed.
     logger.info(f"Filtering matches (ranking: {ranking})...")
-    matches = all_matches(final_features, basic_fields_df, private_foundations_df, ranking=ranking)
+    matches = all_matches(features, basic_fields_df, private_foundations_df, ranking=ranking)
 
     percentage_matched = (
         basic_fields_df.loc[matches[INDEX_COLS[0]].unique(), 'filerein_key'].nunique()
@@ -2965,42 +2956,18 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help=(
-            "Test mode: cap both view reads to N rows. Chunks are written "
-            "to a `_test_limit_<N>` subdirectory of the lineage-keyed "
-            "prefix so they can't be confused with production chunks. "
-            "Output tables (privategrants_w_recipients, unioned_grants) "
-            "are still rebuilt — small data while testing, restored on "
-            "the next non-limited run."
+            "Test mode: cap both view reads to N rows. Output tables "
+            "(privategrants_w_recipients, unioned_grants) are still "
+            "rebuilt — small data while testing, restored on the next "
+            "non-limited run."
         ),
     )
     parser.add_argument(
         "--no-resume",
         action="store_true",
         help=(
-            "Force full recompute by ignoring any existing chunks in S3. "
-            "Useful if you suspect the chunks are corrupt or stale."
-        ),
-    )
-    parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=50000,
-        help=(
-            "Candidate pairs per chunk (default: 50000). Larger values mean "
-            "fewer S3 round-trips on resume but more memory per "
-            "compare.compute() call and more lost work if a single chunk "
-            "fails. Note: changing this invalidates any existing chunks at "
-            "the same prefix — they map to different pair ranges."
-        ),
-    )
-    parser.add_argument(
-        "--resume-workers",
-        type=int,
-        default=32,
-        help=(
-            "Concurrent S3 GETs when reading existing chunks during resume "
-            "(default: 32). Pure I/O — increase on a fat pipe, decrease if "
-            "you hit S3 throttling."
+            "Score again, ignoring the scored pairs an earlier run on the "
+            "same rows saved to S3."
         ),
     )
     parser.add_argument(
@@ -3018,7 +2985,7 @@ if __name__ == "__main__":
         action="store_true",
         help=(
             "Take the _current relations that carry the stamp of the source "
-            "versions and input shape the checkpoints are keyed on as they "
+            "versions and the current input shape as they "
             "stand, and rebuild only the rest (and what reads them): a restart "
             "after a run that rebuilt them, or was stopped partway through "
             "them, with no load or ingest since. The views are still created."
@@ -3029,10 +2996,11 @@ if __name__ == "__main__":
         type=int,
         default=1,
         help=(
-            "Processes computing chunks (default 1, the serial loop). Forked "
-            "from the run, so the frames are shared; each worker still copies "
-            "the pages of the strings it touches, a few GB. Size it to the "
-            "box's memory: 12 on an r6i.8xlarge."
+            "Processes scoring pairs (default 1; one scores a full run in "
+            "minutes). Forked from the run, so they start on its memory, but "
+            "each comes to hold its own copy of much of the text it reads: "
+            "add them only on a host with memory to spare, never more than "
+            "one per core."
         ),
     )
     parser.add_argument(
@@ -3046,8 +3014,8 @@ if __name__ == "__main__":
             "geographic support, then an exact name, then a filing or "
             "correction over a BMF line among exact names, then the score; "
             "or 'weighted', the score alone, the order of the runs up to "
-            "2026-10-27. Stamped on the build; the checkpoints are the same "
-            "under either."
+            "2026-10-27. Stamped on the build; the scored pairs are the "
+            "same under either."
         ),
     )
     parser.add_argument(
@@ -3062,17 +3030,15 @@ if __name__ == "__main__":
             "a new privategrants_w_recipients next to a stale unioned_grants, "
             "where the default (one transaction) leaves both as the last run "
             "left them. Rerun the matcher with --skip-rebuild to put them "
-            "right: the chunks are resumed from S3, and the reads, the pair "
-            "index and the write phase are redone."
+            "right: the scored pairs are taken from S3, and the reads and "
+            "the write phase are redone."
         ),
     )
     args = parser.parse_args()
 
     match_records(
         limit=args.limit,
-        resume_from_checkpoints=not args.no_resume,
-        chunk_size=args.chunk_size,
-        resume_workers=args.resume_workers,
+        resume=not args.no_resume,
         recovered_policy=args.recovered_policy,
         skip_rebuild=args.skip_rebuild,
         workers=args.workers,
