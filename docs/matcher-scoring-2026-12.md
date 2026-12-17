@@ -68,17 +68,21 @@ seconds and raised its swap by 0.7 GB; the watchdog stopped it.
 
 ## Timings
 
-On the t3.xlarge (4 vCPUs, 16 GB), one worker, every tuple of a full run:
+On the t3.xlarge (4 vCPUs, 16 GB), one worker, every tuple of a full run, in
+seconds:
 
-| phase | seconds |
-|---|---|
-| clean names and addresses | 1,322 |
-| find and score the pairs | 447 |
-| rank | 269 |
+| phase | new scorer | and new cleaning |
+|---|---|---|
+| clean names and addresses | 1,322 | 277 |
+| find and score the pairs | 447 | 383 |
+| rank | 269 | 208 |
+
+Only the first line changed between the two runs. The other two fell because
+the box was idle for the second and was not for the first.
 
 In October finding and scoring the pairs took 156 minutes, the scoring on
-twelve workers of an r6i.8xlarge. Now it takes 7.4 on one of a machine an
-eighth of the size. Other jobs ran on the box for part of the time.
+twelve workers of an r6i.8xlarge. Now it takes about 7 on one of a machine an
+eighth of the size.
 
 **Memory.** The replay ran in eight parts of the tuples and peaked at 5.4 GB.
 The matcher itself does not split its tuples. A replay of 2.6 million tuples
@@ -86,9 +90,14 @@ in one part had passed 9.2 GB when the box, shared with other jobs, ran out,
 so a full run does not fit beside other work on 16 GB. I have not measured
 what it needs alone.
 
-**What is slow now.** Cleaning: 22 minutes here. `create_clean_address` runs a
-pattern of a few hundred abbreviations once per row, on one core, and is the
-next thing to fix. After it come the database phases: the rebuild of the
-`_current` relations (37 minutes in October) and the write (24).
+**Cleaning.** `create_clean_address` tried one pattern of 420 abbreviations at
+every position of every address. Each abbreviation is a single word, so
+`clean_address` looks each word up once. The second replay above is the
+proof: the same 0 differences in winners and in all 27,696,287 pairs' address
+scores. `tests/test_address_cleaning.py` holds it to the old pattern on
+20,000 made-up addresses.
+
+**What is slow now.** The database phases: the rebuild of the `_current`
+relations (37 minutes in October) and the write (24).
 
 **Not run yet.** The matcher and the preflight, end to end, on this code.
