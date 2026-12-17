@@ -42,7 +42,7 @@ back, and a test holds it.
 
 **One known difference.** The two libraries count an accent typed as a
 separate combining mark differently. Ordinary accented letters score the
-same. No winner below moved for it.
+same. No pair of the run below differs for it.
 
 ## The proof
 
@@ -50,39 +50,45 @@ same. No winner below moved for it.
 
 | check | rows | result |
 |---|---|---|
-| Winners, against production's output of 2026-10-30 | all 2,594,841 matched tuples, the whole universe (3,356,738 rows) | 0 differences in EIN, tier, arm or filer name |
-| Pairs and scores, against the old scorer | 1.5 million real pairs, MA and NY | the same pairs; scores equal to the last bit of a float |
-| Pairs, against the same rules written in DuckDB | 32.9 million pairs, MA and NY | the same 218,205 pairs |
+| Winners, against production's output of 2026-10-30 | all 4,094,226 grant tuples, the whole universe (3,356,738 rows) | 0 differences in EIN, tier, arm or filer name: the 2,594,841 matched tuples match the same, the other 1,499,385 stay unmatched |
+| Pairs and scores, against the run's 46,086 stored chunks | all 27,696,287 pairs the final rules accept | 0 differences, to nine decimals |
+| Pairs, against the same rules written in DuckDB | 32.9 million candidate pairs, MA and NY | the same 218,205 pairs |
 | Pairs, scores and winners, against `recordlinkage` | made-up rows with empty addresses, names that clean to nothing, missing states | the same (`tests/test_score_blocks.py`) |
 
-The first check covers the tuples October matched. It would show a match
-lost or moved, not a match added to one of the 1.5 million tuples that had
-none. `scorer_parity chunks` closes that gap: it compares every pair with
-the 46,086 chunks of 10-30, still in S3. **It has not been run.** It needs the
-grants view read in full, which sorts 18 million rows on the shared
-instance, so it waits for a night window.
+The stored pairs compare by universe row and scores, not by grant tuple: a
+chunk names its tuple by position in the database's sort order. The replay
+uses the name-only rule of that run, not the wider one merged after it
+(PR #89), so a difference could only come from the scorer. The next run will
+differ from October's by that rule.
+
+Reading the tuples took 7 minutes on the db.t4g.medium by day: the instance
+streams the rows and the proof finds the distinct ones. A first attempt that
+grouped and sorted them in the database wrote 2 GB of temporary files in 30
+seconds and raised its swap by 0.7 GB; the watchdog stopped it.
 
 ## Timings
 
-On the t3.xlarge (4 vCPUs, 16 GB), one worker, with other jobs holding
-about three of the cores, the winners check took:
+On the t3.xlarge (4 vCPUs, 16 GB), one worker, every tuple of a full run:
 
 | phase | seconds |
 |---|---|
-| clean names and addresses | 1,013 |
-| score | 344 |
-| rank | 253 |
+| clean names and addresses | 1,322 |
+| find and score the pairs | 447 |
+| rank | 269 |
 
-That is 5.7 minutes for 63% of a run's tuples, pairs found and scored. In
-October the same two steps took 156 minutes for all of them, the scoring on
-twelve workers of a faster machine.
+In October finding and scoring the pairs took 156 minutes, the scoring on
+twelve workers of an r6i.8xlarge. Now it takes 7.4 on one of a machine an
+eighth of the size. Other jobs ran on the box for part of the time.
 
-**Memory.** The check ran in eight parts of the tuples and peaked at 4.7 GB.
-In one part it had passed 9.2 GB when the box, shared with other jobs, ran
-out. So a full run does not fit beside other work on 16 GB. I have not
-measured what it needs alone.
+**Memory.** The replay ran in eight parts of the tuples and peaked at 5.4 GB.
+The matcher itself does not split its tuples. A replay of 2.6 million tuples
+in one part had passed 9.2 GB when the box, shared with other jobs, ran out,
+so a full run does not fit beside other work on 16 GB. I have not measured
+what it needs alone.
 
-**What is slow now.** Cleaning. `create_clean_address` runs a pattern of a few
-hundred abbreviations once per row, on one core, and is the next thing to
-fix. After it come the database phases: the rebuild of the `_current`
-relations (37 minutes) and the write (24).
+**What is slow now.** Cleaning: 22 minutes here. `create_clean_address` runs a
+pattern of a few hundred abbreviations once per row, on one core, and is the
+next thing to fix. After it come the database phases: the rebuild of the
+`_current` relations (37 minutes in October) and the write (24).
+
+**Not run yet.** The matcher and the preflight, end to end, on this code.
