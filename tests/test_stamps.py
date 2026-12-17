@@ -12,16 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("recordlinkage")
-
-from givingtuesday_datamart import current_grants as cg  # noqa: E402
-from givingtuesday_datamart import grant_matching as gm  # noqa: E402
-from givingtuesday_datamart import ingestion  # noqa: E402
-from givingtuesday_datamart._internal import db  # noqa: E402
-from givingtuesday_datamart.own_extract import patch, release  # noqa: E402
-from test_current_stamp import VERSIONS, _Connection, sessions_of  # noqa: E402
-from test_grant_matching import Session  # noqa: E402
-from test_pf_current_rules import _Result  # noqa: E402
+from givingtuesday_datamart import current_grants as cg
+from givingtuesday_datamart import grant_matching as gm
+from givingtuesday_datamart import ingestion
+from givingtuesday_datamart._internal import db
+from givingtuesday_datamart.own_extract import patch, release
+from test_current_stamp import VERSIONS, _Connection, sessions_of
+from test_grant_matching import Session
+from test_pf_current_rules import _Result
 
 STAGING = sorted({n for inputs in cg._INPUTS.values() for n in inputs if n not in cg._INPUTS})
 

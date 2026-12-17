@@ -2,14 +2,16 @@
 pairs, the same scores, in the same order, whatever the workers and however
 the blocks are cut. ``_library`` is the scoring of every run up to October
 2026, kept here as the reference."""
+import inspect
+import io
+import types
+
 import botocore.exceptions
 import numpy as np
 import pandas as pd
 import pytest
 
-recordlinkage = pytest.importorskip("recordlinkage")
-
-from givingtuesday_datamart import corrections_preflight, grant_matching as gm  # noqa: E402
+from givingtuesday_datamart import corrections_preflight, grant_matching as gm
 
 NAMES = ["river fund", "the river fund", "river fund inc", "rivers fund", "st. mary's church", "st marys church",
          "first baptist church", "first baptist church of york", "centro cultural josé martí", "...", "& inc", "ymca"]
@@ -17,7 +19,9 @@ STREETS = ["", "1 main st", "1 main street", "100 n main st ste 4", "po box 12",
 
 
 def _library(universe, grants, rules):
-    """``pair_scores`` and the chunk loop as they were until 2026-12."""
+    """``pair_scores`` and the chunk loop as they were until 2026-12. Skips
+    the test that asks for it where the library is not installed."""
+    recordlinkage = pytest.importorskip("recordlinkage")
     pairs = gm.candidate_pairs(universe, grants)
     compare = recordlinkage.Compare()
     compare.exact("clean_zip", "clean_zip", label="zip_score")
@@ -84,6 +88,23 @@ def test_the_workers_and_the_cuts_change_nothing(monkeypatch):
     assert not gm._SCORING                               # nothing of a run stays behind
 
 
+@pytest.mark.parametrize("floor", [.55, .6, .65, .7, .75, .8, .85, .9, .95])
+def test_a_pair_at_the_name_floor_is_the_rules_to_decide(floor):
+    """RapidFuzz's cutoff is not exact: 1e-9 under 0.60, 0.80 or 0.85 it drops
+    the pairs that score just that."""
+    rng = np.random.default_rng(0)
+    names = np.unique(["".join(rng.choice(list("abcde"), n)) for n in rng.integers(3, 11, 400)]).astype(object)
+    rows = pd.DataFrame({"name1_key": names, "name2_key": "", "address1_key": "1 main st", "address2_key": "",
+                         "addresscity_key": "york", "addressstate_key": "pa", "addresszip_key": "17401"}).astype(object)
+    universe, grants = gm.prepare(rows.copy()), gm.prepare(rows.copy())
+    rules = {**gm.FINAL_FILTER_RULES, "good_enough_name_name_min": floor, "near_perfect_addr_name_min": floor}
+    every = gm.pair_scores(gm.candidate_pairs(universe, grants), universe, grants)
+    expected = gm.filter_match_rules(every, **rules)
+    if floor in (.6, .8, .85):
+        assert (expected["name_score"] == floor).any()   # the case is there to lose
+    assert len(gm.score_blocks(universe, grants, rules)) == len(expected)
+
+
 def test_two_rows_without_an_address_do_not_share_one():
     """RapidFuzz scores two empty strings 1. At 1 the near-perfect-name tier
     would match every grant with no address to a namesake with none."""
@@ -135,62 +156,121 @@ def test_the_fingerprint_names_the_rows_their_order_and_the_rules():
     assert len({first, *others}) == 6
 
 
+def test_the_fingerprint_changes_with_the_code_that_scores(monkeypatch):
+    universe, grants = _frames(6, 40, 60)
+
+    def fingerprint():
+        return gm.scores_fingerprint(universe, grants, gm.FINAL_FILTER_RULES)
+
+    first = fingerprint()
+    with monkeypatch.context() as m:
+        m.setattr(gm, "_similarity", lambda left, right, scorer: np.zeros(len(left)))
+        assert fingerprint() != first
+    with monkeypatch.context() as m:
+        m.setattr(gm.rapidfuzz, "__version__", "0")
+        assert fingerprint() != first
+    assert fingerprint() == first
+
+
+def test_every_function_the_scorer_calls_is_in_the_fingerprint():
+    def names_in(code):
+        yield from code.co_names
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                yield from names_in(const)
+
+    source, seen, todo = gm._scoring_code(), set(), [gm.score_blocks]
+    while todo:
+        function = todo.pop()
+        seen.add(function.__name__)
+        assert inspect.getsource(function) in source, f"{function.__name__} is not in _scoring_code"
+        called = (getattr(gm, name, None) for name in names_in(function.__code__))
+        todo += [f for f in called if inspect.isfunction(f) and f.__module__ == gm.__name__ and f.__name__ not in seen]
+    assert {"_similarity", "_blocks", "filter_match_rules"} <= seen
+
+
+class _S3:
+    """The two calls the scores make, on a dict of bytes; ``error`` is raised
+    by both."""
+
+    def __init__(self):
+        self.files, self.error = {}, None
+
+    def put_object(self, Bucket, Key, Body):
+        if self.error:
+            raise self.error
+        self.files[f"s3://{Bucket}/{Key}"] = Body
+
+    def get_object(self, Bucket, Key):
+        if self.error:
+            raise self.error
+        if f"s3://{Bucket}/{Key}" not in self.files:
+            raise botocore.exceptions.ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.files[f"s3://{Bucket}/{Key}"])}
+
+
 @pytest.fixture
 def run(monkeypatch):
     """``_do_match_records`` with the database and S3 replaced: the files
-    saved, the number of scorings, and the matches written."""
-    state = {"files": {}, "scored": 0, "written": [], "lineage": []}
+    saved (as the bytes a run writes and reads), the number of scorings, the
+    matches written and what the build rows say of their scores."""
+    s3 = _S3()
+    state = {"s3": s3, "files": s3.files, "scored": 0, "written": [], "builds": {}}
     score = gm.score_blocks
 
     def scoring(*args, **kwargs):
         state["scored"] += 1
         return score(*args, **kwargs)
 
-    def write(df, uri, *, lineage=None):
-        if state.get("broken"):
-            raise botocore.exceptions.EndpointConnectionError(endpoint_url="s3")
-        state["files"][uri] = df
-        state["lineage"].append(lineage)
-
     monkeypatch.setattr(gm, "_load_inputs", lambda *args: _frames(state.get("seed", 7)))
     monkeypatch.setattr(gm, "score_blocks", scoring)
-    monkeypatch.setattr(gm.pqc, "write_dataframe", write)
-    monkeypatch.setattr(gm, "_read_scores", lambda bucket, key: state["files"].get(f"s3://{bucket}/{key}"))
+    monkeypatch.setattr(gm.boto3, "client", lambda name: s3)
+    monkeypatch.setattr(gm, "_add_source_runs", lambda build_id, entries: state["builds"].update({build_id: entries}))
     monkeypatch.setattr(gm, "_write_outputs", lambda df, *args: state["written"].append(df) or (len(df), 0))
-    state["run"] = lambda **kw: gm._do_match_records(s3_bucket="b", build_id="build-1", **kw)
+    state["run"] = lambda build_id="build-1", **kw: gm._do_match_records(s3_bucket="b", build_id=build_id, **kw)
     return state
 
 
 def test_a_restart_on_the_same_rows_takes_the_saved_scores(run):
     run["run"]()
     (uri,) = run["files"]
-    assert uri.startswith("s3://b/grant_matching_scores/") and run["lineage"][0]["build_id"] == "build-1"
-    run["run"]()
+    assert uri.startswith("s3://b/grant_matching_scores/")
+    run["run"]("build-2")
     assert run["scored"] == 1
     pd.testing.assert_frame_equal(run["written"][0], run["written"][1])
-    run["run"](resume=False)
+    # Both build rows name the scores, and the build that scored them.
+    assert run["builds"]["build-1"] == run["builds"]["build-2"]
+    assert run["builds"]["build-2"]["matcher_scores"]["scored_by_build"] == "build-1"
+    assert run["builds"]["build-2"]["matcher_scores"]["fingerprint"] in uri
+    run["run"]("build-3", resume=False)
     assert run["scored"] == 2 and len(run["files"]) == 1
+    assert run["builds"]["build-3"]["matcher_scores"]["scored_by_build"] == "build-3"
     run["seed"] = 8                                      # other rows: another file, scored afresh
     run["run"]()
     assert run["scored"] == 3 and len(run["files"]) == 2
 
 
-def test_a_run_goes_on_when_its_scores_cannot_be_saved(run):
-    run["broken"] = True
+def test_a_run_goes_on_when_its_scores_can_be_neither_read_nor_saved(run):
+    run["s3"].error = botocore.exceptions.EndpointConnectionError(endpoint_url="s3")
     run["run"]()
     assert len(run["written"]) == 1 and not run["files"]
 
 
-def test_only_a_missing_file_reads_as_no_scores(monkeypatch):
-    class Client:
-        def __init__(self, code):
-            self.code = code
+def test_a_damaged_file_is_scored_again_and_replaced(run):
+    run["run"]()
+    (uri, whole), = run["files"].items()
+    run["files"][uri] = whole[:len(whole) // 2]
+    run["run"]()
+    assert run["scored"] == 2 and len(run["files"][uri]) == len(whole)
+    pd.testing.assert_frame_equal(run["written"][0], run["written"][1])
+    run["run"]()
+    assert run["scored"] == 2
 
-        def get_object(self, **kw):
-            raise botocore.exceptions.ClientError({"Error": {"Code": self.code}}, "GetObject")
 
-    monkeypatch.setattr(gm.boto3, "client", lambda name: Client("NoSuchKey"))
-    assert gm._read_scores("b", "k") is None
-    monkeypatch.setattr(gm.boto3, "client", lambda name: Client("AccessDenied"))
-    with pytest.raises(botocore.exceptions.ClientError):
-        gm._read_scores("b", "k")
+def test_only_a_file_that_is_there_and_unreadable_is_worth_a_warning(monkeypatch):
+    s3, warnings = _S3(), []
+    monkeypatch.setattr(gm.boto3, "client", lambda name: s3)
+    monkeypatch.setattr(gm.logger, "warning", lambda *args, **kw: warnings.append(args))
+    assert gm._read_scores("b", "k") is None and not warnings
+    s3.error = botocore.exceptions.ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+    assert gm._read_scores("b", "k") is None and len(warnings) == 1

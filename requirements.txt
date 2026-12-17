@@ -1,9 +1,10 @@
 boto3
+jellyfish
 pandas
 polars
 psycopg2-binary
 pyarrow
-recordlinkage
+rapidfuzz
 requests
 sqlalchemy
 tqdm

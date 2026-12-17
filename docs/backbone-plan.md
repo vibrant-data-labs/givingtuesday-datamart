@@ -9,7 +9,7 @@ The Giving Tuesday Datamart integration has served as a prototype: it works end-
 2. Slow / memory-hungry queries — keyword search loads the entire joined-text table into Python memory; the web app is slow; matching requires an r7a.4xlarge.
 
 **What is explicitly out of scope:**
-- Migrating off `recordlinkage` (deliberate choice, stays).
+- Migrating off `recordlinkage` (deliberate choice, stays). *(Superseded in December 2026: RapidFuzz scores the pairs, [matcher-scoring-2026-12.md](matcher-scoring-2026-12.md).)*
 - Introducing DuckDB as a primary store (team doesn't use it regularly).
 - Replacing the vdl-tools integration pattern (this repo remains vdl-tools-native).
 
@@ -145,7 +145,7 @@ These run as a rolling backlog once Phases 1–2 make iteration safe.
 | Search | Postgres FTS (`tsvector` + GIN) | One system, no new ops surface. Working in production (`nonprofit_text`, sub-second multi-token queries with English stemming). |
 | Orchestration | Python entrypoint + EC2 (cron deferred) | Airflow/Prefect remain premature. EC2 sized for ingestion + matching (matching still needs r7a.4xlarge until the memory footprint work in Phase 3). |
 | Historical migration | None — re-ingest from scratch | Re-ingest done; old `irs_filings.*` schema retired. |
-| Fuzzy matching | Keep `recordlinkage` | Deliberate; matching pipeline ported, not rewritten. |
+| Fuzzy matching | Keep `recordlinkage` *(until December 2026; now RapidFuzz)* | Deliberate; matching pipeline ported, not rewritten. |
 | Column typing | All-TEXT staging, consumer-side casts | Pragmatic deviation from original plan. Typed schemas deferred until the typing effort justifies itself. |
 | Schema evolution | Overwrite-on-success + validation (no versioned snapshots) | Pragmatic deviation. Validation has been sufficient as a safety net; revisit if rollback becomes needed. |
 | Matching checkpoints | Lineage-keyed S3 prefix `pg_<v>/bf_<v>/` | Re-ingesting either source rotates the prefix; old chunks can't be silently reused against new data. |

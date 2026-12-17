@@ -31,14 +31,19 @@ cleaned name from any zip, and compares addresses (Levenshtein) only for
 what is left. The measures, the thresholds, the guards and the ranking are
 unchanged. The preflight uses the same function.
 
-One file of scored pairs replaces the chunks. Its name is a hash of the rows
-and the rules, so a restart after a failed write finds it and a changed
-input cannot.
+One file of scored pairs replaces the chunks. Its name is a hash of the rows,
+the rules, the scoring functions' source and RapidFuzz's version, so a restart
+after a failed write finds it and a changed input or scorer cannot. A file
+that cannot be read is scored again. The build's
+`source_runs -> 'matcher_scores'` says which build scored the pairs it ranked.
 
-**One trap.** RapidFuzz scores two empty strings 1, where the old code gave
+**Two traps.** RapidFuzz scores two empty strings 1, where the old code gave
 0. Taken as it comes, a grant with no address would have matched a filer
 with none on the name alone, whatever the states. `_similarity` puts the 0
-back, and a test holds it.
+back, and a test holds it. And its score cutoff is not exact: set 1e-9 under a
+floor of 0.60, 0.80 or 0.85, it drops the pairs that score just that. At the
+0.70 of the rules it loses none, so no run was touched. The cutoff is now 1e-6
+under the floor, which keeps them at every floor tested (0.55 to 0.95).
 
 **One known difference.** The two libraries count an accent typed as a
 separate combining mark differently. Ordinary accented letters score the

@@ -19,13 +19,11 @@ from functools import partial
 import pandas as pd
 import pytest
 
-pytest.importorskip("recordlinkage")
-
-from givingtuesday_datamart import current_grants as cg  # noqa: E402
-from givingtuesday_datamart import grant_matching as gm  # noqa: E402
-from givingtuesday_datamart._internal import db  # noqa: E402
-from test_grant_matching import Session, shows  # noqa: E402
-from test_pf_current_rules import _Connection as _BuildConnection, _Result  # noqa: E402
+from givingtuesday_datamart import current_grants as cg
+from givingtuesday_datamart import grant_matching as gm
+from givingtuesday_datamart._internal import db
+from test_grant_matching import Session, shows
+from test_pf_current_rules import _Connection as _BuildConnection, _Result
 
 VERSIONS = {"irs_990pf_grants": "2026_10_25", "irs_990_basic_fields": "2026_10_25",
             "irs_990pf_basic_fields": "2026_10_25", "irs_eo_bmf": "2026_10_13"}
@@ -259,7 +257,7 @@ def run_inputs(monkeypatch, catalog, *, skip_rebuild=False, versions_after=None,
                         lambda connection, **kw: calls.append(("views", kw["recovered_policy"])))
     monkeypatch.setattr(gm, "recovered_digest",
                         lambda connection, policy: {"policy_version": policy, "rows": 5, "digest": "0a1b2c3d"})
-    monkeypatch.setattr(gm, "_stamp_recovered", lambda build_id, recovered: calls.append(("recovered", build_id)))
+    monkeypatch.setattr(gm, "_add_source_runs", lambda build_id, entries: calls.append(("recovered", build_id)))
     monkeypatch.setattr(pd, "read_sql_query", lambda sql, connection: calls.append(("read",)) or pd.DataFrame())
     gm._load_inputs(None, None, "build-1", skip_rebuild)
     return calls, opened

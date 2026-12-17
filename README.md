@@ -245,8 +245,9 @@ To make officers part of the default refresh, flip
 
 ```bash
 # Match private-foundation grants to recipient EINs and rebuild
-# public.unioned_grants. --workers: one scoring process per core.
-python -m givingtuesday_datamart.grant_matching --workers 4
+# public.unioned_grants. One process scores a full run in minutes; --workers N
+# adds more, each with its own copy of much of the text (see Memory below).
+python -m givingtuesday_datamart.grant_matching
 
 # Test mode: cap input row counts. The output tables are still rebuilt.
 python -m givingtuesday_datamart.grant_matching --limit 10000
@@ -297,12 +298,20 @@ the address); the proof and the timings are in
 **Restarts.** The pairs the final rules accept are saved as one file,
 `s3://givingtuesday-datamart/grant_matching_scores/<fingerprint>.parquet`,
 when all are scored. The fingerprint is a hash of the rows compared, in
-order, and of the rules, so a run on the same rows takes the file and goes
-straight to the ranking, and any change of the inputs scores afresh. Rerun
-with `--skip-rebuild` after a failed write phase.
+order, the rules, the scoring code and RapidFuzz's version, so a run on the
+same rows takes the file and goes straight to the ranking, and any change of
+those scores afresh. A file that cannot be read is scored again. The build's
+`source_runs -> 'matcher_scores'` names the fingerprint and the build that
+scored it. Rerun with `--skip-rebuild` after a failed write phase.
 `MATCHING_INPUT_SHAPE_VERSION` in `grant_matching.py` is still bumped by
 hand when the dedup rules or the view definitions change: it is in the
 stamp `--skip-rebuild` reads.
+
+**Memory:** a full run's peak is not measured yet. In December 2026 a replay of
+2.6 million of the 4.1 million tuples in one part passed 9.2 GB when a 16 GB
+host shared with other jobs ran out, so do not run it beside other work on
+16 GB. Take a host with room to spare, keep `--workers` low, and watch the
+first run.
 
 **Storage:** two phases of the run dip the shared instance's free
 storage and give it back: the rebuild of the six `_current` relations
@@ -463,11 +472,12 @@ python -m givingtuesday_datamart.sources build-canonical
 #    a correction row no longer blocks/scores/wins — fix the CSV first.
 python -m givingtuesday_datamart.corrections_preflight
 
-# 6. Grant matching — on the big-memory host (see Memory note above).
+# 6. Grant matching — on a host with memory to spare (see Memory note above).
 #    Rebuilds the _current dedup relations and matching views itself,
 #    then matches and rebuilds privategrants_w_recipients +
 #    unioned_grants (ANALYZE + indexes included). Full recompute on new
-#    source versions (~6 h); crash-resume on identical inputs is fast.
+#    source versions, most of it the database phases since December
+#    2026; a restart on identical inputs takes the saved scores.
 python -m givingtuesday_datamart.grant_matching
 
 # 7. Regression gate — run before trusting or shipping the new match

@@ -1,5 +1,6 @@
 import concurrent.futures as cf
 import hashlib
+import inspect
 import io
 import json
 import multiprocessing
@@ -15,7 +16,9 @@ import botocore.exceptions
 import numpy as np
 import pandas as pd
 import jellyfish
+import pyarrow as pa
 import pyarrow.parquet as pq
+import rapidfuzz
 from rapidfuzz.distance import JaroWinkler, Levenshtein
 from rapidfuzz.process import cdist, cpdist
 from sqlalchemy import text
@@ -965,19 +968,19 @@ def _insert_started_build(build_id: str, started_at: datetime, source_runs: dict
         )
 
 
-def _stamp_recovered(build_id: str, recovered: dict) -> None:
-    """Add the recovered grants a run took (the policy, the rows, their
-    digest) to its build's ``source_runs``."""
+def _add_source_runs(build_id: str, entries: dict) -> None:
+    """Add to a build's ``source_runs`` what the run only learns on its
+    way: the recovered grants it took, the scores it ranked."""
     with get_session(config=datamart_config()) as session:
         session.execute(
             text(
                 f"""
                 UPDATE {CANONICAL_BUILDS_TABLE}
-                SET source_runs = source_runs || CAST(:recovered AS JSONB)
+                SET source_runs = source_runs || CAST(:entries AS JSONB)
                 WHERE build_id = :build_id
                 """
             ),
-            {"build_id": build_id, "recovered": json.dumps({recovered_loader.TABLE: recovered})},
+            {"build_id": build_id, "entries": json.dumps(entries)},
         )
 
 
@@ -1114,24 +1117,33 @@ def after_current_build(connection, table: str, recovered_policy: str) -> None:
 # Scoring is one step of minutes, so a run keeps one file of it, written when
 # every pair is scored: a run that fails after it (the write phase, the
 # database) starts again at the ranking. The file's name is a fingerprint of
-# what the scores are a function of, the rows themselves in their order and
-# the rules, so a file is found only by a run on the same rows: no source
-# version, corrections hash or hand-bumped number stands in for them, and a
-# patch of the sources under the same release changes the name.
+# what the scores are a function of (the rows themselves in their order, the
+# rules, the code that scores them and RapidFuzz's version), so a file is
+# found only by a run that would score the same: no source version,
+# corrections hash or hand-bumped number stands in for them. A patch of the
+# sources under the same release changes the name, and so does any edit of
+# the scoring functions, a comment included: scoring again takes minutes.
 
 SCORES_PREFIX = "grant_matching_scores"
-# Bump when the scores of the same rows change: another similarity measure,
-# another way to block.
-SCORER_VERSION = 1
 # The columns of a prepared frame the scores are a function of.
 _SCORED_COLUMNS = ['clean_zip', 'full_name', 'compare_name', 'compare_addr', 'compare_state']
+
+
+def _scoring_code() -> str:
+    """The source of every function of this module a pair's scores go
+    through once the rows are cleaned, and the version of the library that
+    compares the strings. ``tests/test_score_blocks.py`` fails when the
+    scorer calls one that is not listed."""
+    functions = [score_blocks, _score_batch, _zip_block_pairs, _name_block_pairs, _blocks, _batches, _name_floor,
+                 _similarity, _shared_codes, _equal, _text, filter_match_rules]
+    return "\n".join([rapidfuzz.__version__, *map(inspect.getsource, functions)])
 
 
 def scores_fingerprint(universe_df: pd.DataFrame, grants_df: pd.DataFrame, rules: dict) -> str:
     """What the scores of two prepared frames depend on, as 16 characters:
     the scored columns of every row, in order (the scores name rows by
-    position), the rules that kept them and the scorer's version."""
-    digest = hashlib.sha256(json.dumps([SCORER_VERSION, rules], sort_keys=True).encode())
+    position), the rules that kept them and the code that scores them."""
+    digest = hashlib.sha256(json.dumps([_scoring_code(), rules], sort_keys=True).encode())
     for df in (universe_df, grants_df):
         digest.update(str(len(df)).encode())
         for column in _SCORED_COLUMNS:
@@ -1141,15 +1153,19 @@ def scores_fingerprint(universe_df: pd.DataFrame, grants_df: pd.DataFrame, rules
     return digest.hexdigest()[:16]
 
 
-def _read_scores(bucket: str, key: str) -> pd.DataFrame | None:
-    """The saved scores at ``key``, or None when there are none."""
+def _read_scores(bucket: str, key: str) -> tuple[pd.DataFrame, dict] | None:
+    """The saved scores at ``key`` and the lineage they were saved with, or
+    None when there are none. A file that cannot be read is logged and
+    taken for none: scoring again gives the same scores, in minutes."""
     try:
         body = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
-    except botocore.exceptions.ClientError as err:
-        if err.response["Error"]["Code"] in ("NoSuchKey", "404"):
-            return None
-        raise
-    return pq.read_table(io.BytesIO(body)).to_pandas()
+        table = pq.read_table(io.BytesIO(body))
+    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError, OSError, pa.ArrowException) as err:
+        code = err.response["Error"]["Code"] if isinstance(err, botocore.exceptions.ClientError) else None
+        if code not in ("NoSuchKey", "404"):
+            logger.warning("The scores at s3://%s/%s could not be read: scoring again", bucket, key, exc_info=True)
+        return None
+    return table.to_pandas(), json.loads((table.schema.metadata or {}).get(b"vdl_lineage", b"{}"))
 
 
 def _save_scores(features: pd.DataFrame, uri: str, lineage: dict) -> None:
@@ -1864,9 +1880,12 @@ def _zip_block_pairs(line) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     u, g = st['zip_u'][u0:u1], st['zip_g'][g0:g1]
     u_names, u_of = np.unique(st['name_u'][u], return_inverse=True)
     g_names, g_of = np.unique(st['name_g'][g], return_inverse=True)
-    # The floor less a hair: the rules decide at the threshold, not the cutoff.
+    # A little under the floor: the rules decide at the threshold, not the
+    # cutoff. Not by less: RapidFuzz 3.14 drops the pairs at 0.60, 0.80 and
+    # 0.85 exactly when the cutoff is 1e-9 under them (it seems to round it
+    # to 32 bits).
     scores = cdist(st['names'][u_names], st['names'][g_names], scorer=JaroWinkler.normalized_similarity,
-                   score_cutoff=st['floor'] - 1e-9, dtype=np.float64)
+                   score_cutoff=st['floor'] - 1e-6, dtype=np.float64)
     scores = scores[u_of][:, g_of]
     rows, columns = np.nonzero(scores)
     u, g, name = u[rows], g[columns], scores[rows, columns]
@@ -2712,7 +2731,9 @@ def match_records(
 
     Each run is recorded in ``datamart_meta.canonical_builds`` with
     ``build_kind='grant_matching'``, the ingest_run_ids of every staging
-    source at run time, the ranking (``source_runs -> 'matcher'``), and
+    source at run time, the ranking (``source_runs -> 'matcher'``), the
+    scores it ranked (``-> 'matcher_scores'``: their fingerprint and the
+    build that scored them, an earlier one when they were reused), and
     (on success) the row counts of
     ``public.privategrants_w_recipients`` and ``public.unioned_grants``.
     Consumers can join against ``datamart_meta.ingest_runs`` to detect
@@ -2735,7 +2756,7 @@ def match_records(
     # another ranking give other tables.
     source_runs["matcher"] = {"ranking": ranking}
     # So are the recovered grants; the run reads them once, after the
-    # rebuild, and stamps them on this row (``_stamp_recovered``).
+    # rebuild, and stamps them on this row (``_add_source_runs``).
     _insert_started_build(build_id, started_at, source_runs)
     logger.info(f"Starting grant matching build {build_id}")
 
@@ -2839,7 +2860,7 @@ def _load_inputs(
         # source_runs name them.
         recovered = recovered_digest(connection, recovered_policy)
         if build_id is not None:
-            _stamp_recovered(build_id, recovered)
+            _add_source_runs(build_id, {recovered_loader.TABLE: recovered})
         if limit is not None:
             logger.info(f"limit={limit} (TEST MODE)")
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
@@ -2888,15 +2909,20 @@ def _do_match_records(
     fingerprint = scores_fingerprint(basic_fields_df, private_foundations_df, FINAL_FILTER_RULES)
     scores_key = f"{SCORES_PREFIX}/{fingerprint}.parquet"
     scores_uri = f"s3://{s3_bucket}/{scores_key}"
-    features = _read_scores(s3_bucket, scores_key) if resume else None
-    if features is not None:
-        logger.info(f"Taking the {len(features):,} scored pairs an earlier run on these rows saved: {scores_uri}")
+    saved = _read_scores(s3_bucket, scores_key) if resume else None
+    scored_by = build_id
+    if saved is not None:
+        features, lineage = saved
+        scored_by = lineage.get("build_id")
+        logger.info(f"Taking the {len(features):,} scored pairs build {scored_by} saved for these rows: {scores_uri}")
     else:
         logger.info(f"Scoring {len(basic_fields_df):,} universe rows against {len(private_foundations_df):,} "
                     f"grant tuples with {workers} worker(s)...")
         features = score_blocks(basic_fields_df, private_foundations_df, FINAL_FILTER_RULES, workers=workers)
         logger.info(f"Scored: {len(features):,} pairs pass the final rules. Saving them to {scores_uri}")
         _save_scores(features, scores_uri, lineage={"build_id": build_id, "fingerprint": fingerprint})
+    if build_id is not None:
+        _add_source_runs(build_id, {"matcher_scores": {"fingerprint": fingerprint, "scored_by_build": scored_by}})
 
     # --- 7. FILTER ---
     logger.info(f"Filtering matches (ranking: {ranking})...")
@@ -2970,8 +2996,11 @@ if __name__ == "__main__":
         type=int,
         default=1,
         help=(
-            "Processes scoring pairs (default 1). Forked from the run, so "
-            "the frames are shared: one per core."
+            "Processes scoring pairs (default 1; one scores a full run in "
+            "minutes). Forked from the run, so they start on its memory, but "
+            "each comes to hold its own copy of much of the text it reads: "
+            "add them only on a host with memory to spare, never more than "
+            "one per core."
         ),
     )
     parser.add_argument(
