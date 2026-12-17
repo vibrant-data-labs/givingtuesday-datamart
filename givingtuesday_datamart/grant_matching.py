@@ -22,7 +22,7 @@ from sqlalchemy import text
 from tqdm import tqdm
 
 from givingtuesday_datamart._internal import parquet_cache as pqc
-from givingtuesday_datamart._internal.address_cleaning import ADDRESS_PATTERN, USPS_MAP, create_clean_address
+from givingtuesday_datamart._internal.address_cleaning import clean_address, create_clean_address
 from givingtuesday_datamart._internal.db import get_session
 from givingtuesday_datamart._internal.logger import logger
 from givingtuesday_datamart.current_grants import (
@@ -1278,8 +1278,12 @@ def prepare(df: pd.DataFrame, addresses: bool = True) -> pd.DataFrame:
 
 def add_compare_addr(df: pd.DataFrame) -> pd.DataFrame:
     """``compare_addr``, the address as one normalized string, added in
-    place. (``apply`` over no rows gives a frame, not a column.)"""
-    df['compare_addr'] = df.apply(create_clean_address, axis=1) if len(df) else ""
+    place."""
+    # Plain dicts: a Series per row, as apply makes them, costs more than the cleaning.
+    parts = ['address1_key', 'address2_key', 'addresscity_key', 'addressstate_key']
+    df['compare_addr'] = pd.Series(
+        [create_clean_address(dict(zip(parts, row))) for row in zip(*(df[part] for part in parts))],
+        index=df.index, dtype=object)
     return df
 
 
@@ -2020,8 +2024,7 @@ def _place(value: str) -> str:
     """A city, or an address line, as the address score writes it
     (``create_clean_address``): upper case, the USPS abbreviations (FORT is
     FT, MOUNT is MT), punctuation dropped, single spaces."""
-    value = ADDRESS_PATTERN.sub(lambda m: USPS_MAP[m.group().upper().replace('.', '')], value.upper())
-    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', '', value)).strip()
+    return clean_address(value)
 
 
 def _state(value: str) -> str:

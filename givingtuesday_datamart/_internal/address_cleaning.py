@@ -186,28 +186,27 @@ USPS_MAP = {
     'SOUTHWEST': 'SW', 'SW': 'SW',
 }
 
-USPS_KEYS = sorted(USPS_MAP.keys(), key=len, reverse=True)
-ADDRESS_PATTERN = re.compile(
-    r'\b(' + '|'.join(re.escape(k) for k in USPS_KEYS) + r')\b\.?',
-    re.IGNORECASE,
-)
+_WORD = re.compile(r'\w+')
+_MARK = re.compile(r'[^\w\s]')
+_SPACES = re.compile(r'\s+')
+
+
+def clean_address(value: str) -> str:
+    """An address line as the address score compares it: upper case, each
+    word that is a USPS abbreviation's long or variant form replaced by the
+    abbreviation, punctuation dropped, single spaces.
+
+    Every key of ``USPS_MAP`` is one word, so a word is looked up once. Until
+    December 2026 one pattern of all 420 keys was tried at every position of
+    every address, which was most of the matcher's cleaning time."""
+    value = _WORD.sub(lambda word: USPS_MAP.get(word[0], word[0]), value.upper())
+    return _SPACES.sub(' ', _MARK.sub('', value)).strip()
 
 
 def create_clean_address(
     row,
     address_part_columns=('address1_key', 'address2_key', 'addresscity_key', 'addressstate_key'),
 ):
+    """The address of a row, its parts as one cleaned string."""
     parts = [row[col] for col in address_part_columns]
-    name = " ".join([p.strip() for p in parts if p.strip()])
-
-    if not isinstance(name, str):
-        return ""
-
-    name = name.upper().strip()
-    name = ADDRESS_PATTERN.sub(
-        lambda x: USPS_MAP[x.group().upper().replace('.', '')],
-        name,
-    )
-    name = re.sub(r'[^\w\s]', '', name)
-    name = re.sub(r'\s+', ' ', name).strip()
-    return name
+    return clean_address(" ".join([p.strip() for p in parts if p.strip()]))
