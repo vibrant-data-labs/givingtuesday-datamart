@@ -42,8 +42,9 @@ import sys
 import pandas as pd
 from sqlalchemy import text
 
-from givingtuesday_datamart._internal.db import get_configuration, get_session
+from givingtuesday_datamart._internal.db import get_session
 from givingtuesday_datamart._internal.logger import logger
+from givingtuesday_datamart.ingestion import datamart_config
 from givingtuesday_datamart.grant_matching import (
     FULL_NAME_SQL,
     GOVERNMENT_NAME_EXACT_MIN,
@@ -181,9 +182,7 @@ AMT = r"CASE WHEN {col} ~ '^-?[0-9]+(\.[0-9]+)?$' THEN {col}::numeric END"
 
 
 def _config():
-    config = get_configuration()
-    config["postgres"]["database"] = "gt_datamart"
-    return config
+    return datamart_config()
 
 
 class Gate:

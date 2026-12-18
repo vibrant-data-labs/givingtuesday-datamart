@@ -617,8 +617,10 @@ only, and no `match_tier` in the matcher's output.
    ```
 
    The `config.ini` needs only the `[postgres]` section; the database name
-   is fixed to `gt_datamart` by `ingestion.datamart_config`. The datamart's
-   security group must accept port 5432 from the box.
+   is fixed to `gt_datamart` by `ingestion.datamart_config`. When the
+   datamart is on a server other than the `[postgres]` host, add a
+   `[postgres_datamart]` section with its `host` (README, Setup, "2. Postgres").
+   The datamart's security group must accept port 5432 from the box.
 
 4. **The instance role, and the network.** The role needs read *and write*
    on `s3://givingtuesday-datamart` (`s3:ListBucket` on the bucket;
