@@ -31,18 +31,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from sqlalchemy import Text, text
-from givingtuesday_datamart._internal.db import get_session, get_configuration
+from givingtuesday_datamart._internal.db import get_session
 from givingtuesday_datamart._internal.logger import logger
+from givingtuesday_datamart.ingestion import datamart_config
 
 
 DEFAULT_PROPUBLICA_REQUESTS_PER_SECOND = 5
 
 
 def _get_config():
-    config = get_configuration()
-    if config["postgres"]["database"] != "gt_datamart":
-        config["postgres"]["database"] = "gt_datamart"
-    return config
+    return datamart_config()
 
 
 def insert_labeled_set_into_table(paths_to_labeled_sets: list[str]):

@@ -33,8 +33,9 @@ from pathlib import Path
 import pandas as pd
 from sqlalchemy import text
 
-from givingtuesday_datamart._internal.db import get_configuration, get_session
+from givingtuesday_datamart._internal.db import get_session
 from givingtuesday_datamart._internal.logger import logger
+from givingtuesday_datamart.ingestion import datamart_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data" / "exploratory"
@@ -48,9 +49,7 @@ CSV_DTYPES = {"filerein": str, "taxyear": str}
 
 
 def _config():
-    config = get_configuration()
-    config["postgres"]["database"] = "gt_datamart"
-    return config
+    return datamart_config()
 
 
 def _run_sql_file(filename: str) -> pd.DataFrame:

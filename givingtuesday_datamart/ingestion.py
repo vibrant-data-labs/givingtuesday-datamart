@@ -31,12 +31,19 @@ from givingtuesday_datamart.validation import ValidationError, validate_ingest
 from givingtuesday_datamart.write_data_to_sql import stream_csv_url_to_table
 
 
-# Dedicated database on the shared VDL RDS host. Kept separate from the main
-# VDL database so a bad refresh can never damage unrelated data, backup/restore
-# is granular, and we can DROP DATABASE during Phase 1 re-ingests without
-# coordinating. Must be created manually on the RDS host before the first
-# refresh — the ingestion path does not create databases.
+# Dedicated database. Kept separate from the main VDL database so a bad refresh
+# can never damage unrelated data, backup/restore is granular, and we can DROP
+# DATABASE during Phase 1 re-ingests without coordinating. Must be created
+# manually on its host before the first refresh — the ingestion path does not
+# create databases.
 DATAMART_DATABASE = "gt_datamart"
+
+# Optional ``config.ini`` section naming the server the datamart lives on, for
+# when that is not the ``[postgres]`` host (Linear VIB-279: the datamarts get a
+# server the apps do not use). Its keys override the same keys of
+# ``[postgres]``; a key it leaves out or leaves empty is inherited. Without the
+# section the datamart is on the ``[postgres]`` host, as it always was.
+DATAMART_SECTION = "postgres_datamart"
 
 META_SCHEMA = "datamart_meta"
 INGEST_RUNS_TABLE = f"{META_SCHEMA}.ingest_runs"
@@ -45,13 +52,17 @@ INGEST_RUNS_TABLE = f"{META_SCHEMA}.ingest_runs"
 def datamart_config() -> dict:
     """Return a config dict pointing at the datamart database.
 
-    Reads the operator's ``config.ini`` (via :func:`get_configuration`) and
-    swaps ``postgres.database`` to ``DATAMART_DATABASE``. Passed as
-    ``config=`` to ``get_session`` and as ``db_config=`` to the
-    ``write_data_to_sql`` helpers.
+    Reads the operator's ``config.ini`` (via :func:`get_configuration`), lays
+    the optional ``[postgres_datamart]`` section over ``[postgres]`` and sets
+    the database to ``DATAMART_DATABASE``, whatever either section says.
+    Passed as ``config=`` to ``get_session`` and as ``db_config=`` to the
+    ``write_data_to_sql`` helpers. Every connection to the datamart goes
+    through here, so this is the one place its host is decided.
     """
     cfg = get_configuration()
-    return {**cfg, "postgres": {**cfg["postgres"], "database": DATAMART_DATABASE}}
+    own = cfg[DATAMART_SECTION] if DATAMART_SECTION in cfg else {}
+    overrides = {key: value for key, value in own.items() if str(value).strip()}
+    return {**cfg, "postgres": {**cfg["postgres"], **overrides, "database": DATAMART_DATABASE}}
 
 # Lineage columns stamped on every row of every ingested staging table.
 # Stored as TEXT on staging (matches the staging convention of all-TEXT); the
