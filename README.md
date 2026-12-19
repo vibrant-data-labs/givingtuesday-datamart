@@ -96,6 +96,19 @@ Configure connection details in either:
   used by the ingest pipeline. Path resolved via
   `GT_DATAMART_CONFIG_PATH` (or legacy `VDL_GLOBAL_CONFIG_PATH`), falling
   back to `./config.ini`.
+
+  When the datamart lives on a server other than the `[postgres]` host, add
+  an optional `[postgres_datamart]` section naming it. Its keys override the
+  same keys of `[postgres]`, what it leaves out is inherited, and the
+  database is always `gt_datamart`. Without the section nothing changes.
+
+  ```ini
+  [postgres_datamart]
+  host = <the datamart server>
+  ```
+
+  Every pipeline connection goes through `ingestion.datamart_config()`, so
+  this section is the one place the datamart's host is set.
 - Or the `GT_DATAMART_PG_*` environment variables, used by the
   read-only client. See [Read-only Python client](#read-only-python-client).
 
