@@ -220,6 +220,14 @@ class BasicFieldsRow(NamedIdentity):
     ``governgrants`` to 0 (TEXT staging often carries empty string instead
     of NULL), so it equals ``total_cash_contributions`` when the line is
     blank.
+
+    ``grants_to_domestic_orgs`` is what the filer paid out in grants to
+    domestic organizations and governments (990 Part IX line 1, column A),
+    NULL when the line is blank. ``total_functional_expenses`` is Part IX
+    line 25, column A. Their ratio says how much of a filer's spending is
+    regranting. Grants to individuals (line 2) and foreign grants (line 3)
+    are not in the first figure. Both default to ``None`` so rows built
+    without them keep working.
     """
 
     ein: str
@@ -236,6 +244,8 @@ class BasicFieldsRow(NamedIdentity):
     total_cash_contributions: int | None
     government_grants: int | None
     total_cash_contributions_no_gov: int | None
+    grants_to_domestic_orgs: int | None = None
+    total_functional_expenses: int | None = None
 
 
 @dataclass(frozen=True)

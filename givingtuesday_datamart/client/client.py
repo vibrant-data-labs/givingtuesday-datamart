@@ -1252,6 +1252,13 @@ class GtDatamartClient:
         the no-gov contribution stays a real number. Consumers that need to
         tell "no government money" from "line not reported" should read
         ``government_grants`` directly.
+
+        ``grants_to_domestic_orgs`` (``graallpaitot``, Part IX line 1) and
+        ``total_functional_expenses`` (``totfunexptot``, Part IX line 25)
+        let a consumer measure how much of a filer's spending is grants to
+        other organizations. Line 1 is NULL on most filings (62% of
+        filer-years since 2019), which means no such grants; line 25 is
+        never NULL. Both hold whole numbers only, checked 2026-12-08.
         """
         if not eins:
             return []
@@ -1275,7 +1282,9 @@ class GtDatamartClient:
                 NULLIF(governgrants, '')::bigint        AS government_grants,
                 (NULLIF(totacashcont, '')::bigint
                     - COALESCE(NULLIF(governgrants, '')::bigint, 0))
-                                                        AS total_cash_contributions_no_gov
+                                                        AS total_cash_contributions_no_gov,
+                NULLIF(graallpaitot, '')::bigint        AS grants_to_domestic_orgs,
+                NULLIF(totfunexptot, '')::bigint        AS total_functional_expenses
             FROM public.basic_fields_current
             WHERE filerein = ANY(:eins)
         """

@@ -58,3 +58,17 @@ def test_summaries_bulk_resolve_once_preserve_totals_and_serialize():
     assert [r['ein'] for r in serialized['granters']] == ['012345678', '987654321']
     assert serialized['granters'][0]['dba_name'] == 'DBA'
     assert serialized['granters'][1]['dba_name'] is None
+
+
+def test_basic_fields_carry_grants_paid_and_functional_expenses():
+    row = dict(ein='123456789', name='Legal', name_secondary=None, dba_1=None, dba_2=None, taxyear=2023,
+               addr_line_1=None, addr_line_2=None, city='City', state='CA', zip='12345', website='example.org',
+               total_revenue_current_year=1000, total_cash_contributions=500, government_grants=None,
+               total_cash_contributions_no_gov=500, grants_to_domestic_orgs=None, total_functional_expenses=900)
+    client, session = _client([[row, dict(row, taxyear=2024, grants_to_domestic_orgs=300)]])
+    blank, paid = client.get_basic_fields(['123456789'], min_taxyear=2019)
+    # A blank line 1 stays None: the filer reported no grants to organizations.
+    assert blank.grants_to_domestic_orgs is None and blank.total_functional_expenses == 900
+    assert paid.grants_to_domestic_orgs == 300
+    sql = session.calls[0][0]
+    assert "NULLIF(graallpaitot, '')::bigint" in sql and "NULLIF(totfunexptot, '')::bigint" in sql
