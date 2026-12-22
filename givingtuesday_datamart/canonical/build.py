@@ -79,6 +79,8 @@ SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 #   "FORM 990, PART III, LINE 4A"      "990 PAGE 2 PART 3"
 #   "Part III Line 4"                  "PART3, LINE1"
 #   "Pt III, Line 31"                  "PTIII,Line 28"
+#   "PART 111, LINE 28"                "Part lll"  (ones or small Ls for III)
+#   "PART THREE LINE 28"               "PARTIIIL4", "PartIIILine4d"
 # So "990" is not required: in a 0.5% sample (2026-12-22) that dropped 11% of
 # the Part III notes, and none of the 50 read belonged to another schedule.
 # What marks another schedule's Part III is its name, in full or abbreviated
@@ -88,13 +90,13 @@ SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 # The patterns stay inside the syntax Postgres and Python's ``re`` read alike
 # (lookarounds, not ``\m`` / ``\M``), so the unit tests run the very strings
 # the build runs. No ``(?:`` either: SQLAlchemy would take ``:x`` for a bind.
-PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|3)(?![a-z0-9])"
+PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|lll|111|3|three)((?![a-z0-9])|(?=l(ine)?[.\s]*[0-9]))"
 OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])sch(edules?|ed)?[.\s-]*[a-np-z](?![a-z0-9])"
 SCHEDULE_O_PART_III_FILTER = (
     f"sidfalrdesc ~* '{PART_III_PATTERN}' AND sidfalrdesc !~* '{OTHER_SCHEDULE_PATTERN}'"
 )
 # Everything that could be meant as Part III, matched loosely on purpose
-# ("PART 111", "PART lll", "PART THREE", "PARTIIIL4", "SCH A PART III"). The
+# ("PART-III", "PART IIIA", "PART 30", "SCH A PART III"). The
 # build reads these rows and logs the ones the filter turns away. It must
 # match every label ``PART_III_PATTERN`` matches.
 PART_III_LOOSE_PATTERN = r"(part|(?<![a-z])pt)[^a-z0-9]*(iii|lll|111|3|three)"

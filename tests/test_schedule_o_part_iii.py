@@ -26,6 +26,8 @@ PART_III = (
     "Part III Line 4", "PART III", "PART3, LINE1", "Other program services Part III line 31",
     "PART I, LINE 1 AND PART III, LINES 1 AND 4A:",
     "Pt III, Line 31", "PTIII,Line 28", "Pt. III, Line 2", "Pt 3, Line 4c", "PT3 LINE 1",
+    "FORM 990 PART 111 LINE 4A", "PART111,LINE 28", "990 EZ PART lll PRIMARY EXEMPT PURPOSE", "PART THREE LINE 28",
+    "PARTIIIL4", "CoreFormPartIII_PartIIILine4d Description of other program services",
     "Schedule O, Part III, Line 4d", "FORM 990 SCH O PART III", "Part III, schedule of programs",
 )
 NOT_PART_III = (
@@ -45,12 +47,13 @@ def test_part_iii_labels_are_kept(label):
     assert re.search(cb.PART_III_LOOSE_PATTERN, label, re.I)      # or the build would never read it
 
 
-@pytest.mark.parametrize("label", NOT_PART_III + NOT_EVEN_NEAR + ("PART 30", "Part 3A", "PART IIII"))
+@pytest.mark.parametrize("label", NOT_PART_III + NOT_EVEN_NEAR + ("PART 30", "Part 3A", "PART IIII", "PART 1111", "PART IIL4", "PART II LINE 4",
+                                                                  "SCH A PART 111", "PART 11, LINE 1"))
 def test_other_labels_are_not(label):
     assert not kept(label)
 
 
-@pytest.mark.parametrize("label", NOT_PART_III + ("PART 111, LINE 28", "Part lll", "PART THREE LINE 28", "PARTIIIL4"))
+@pytest.mark.parametrize("label", NOT_PART_III + ("PART-III", "PART IIIA", "PART 30"))
 def test_a_rejected_label_that_looks_like_part_iii_is_read_for_the_log(label):
     assert re.search(cb.PART_III_LOOSE_PATTERN, label, re.I)
 
@@ -195,7 +198,7 @@ class _Session:
         if "to_regclass" in sql:
             return _Result([self.extract])
         if "NOT _kept" in sql:
-            return _Result([SimpleNamespace(label="PART 111, LINE 28", n=5, total=7),
+            return _Result([SimpleNamespace(label="PART-III, LINE 28", n=5, total=7),
                             SimpleNamespace(label="SCHEDULE A, PART III", n=2, total=7)])
         if "AS from_xml" in sql and "COUNT(_text)" in sql and "CREATE" not in sql:
             return _Result([SimpleNamespace(lines=21, notes=1, from_xml=1)])
@@ -209,7 +212,7 @@ def test_the_build_reads_staging_once_and_logs_the_rejected_labels(extract, capl
         assert cb._build_schedule_o_part_iii(session) == 3
     scans = [s for s in session.statements if "public.schedule_o " in s and "LIMIT 0" not in s]
     assert len(scans) == 1 and "so3_candidates" in scans[0]
-    assert "7 Part III-looking notes rejected by label; most common: 'PART 111, LINE 28' x5" in caplog.text
+    assert "7 Part III-looking notes rejected by label; most common: 'PART-III, LINE 28' x5" in caplog.text
     assert "21 printed lines rejoined into 1 notes" in caplog.text
     assert any("irs_extract.schedule_o\n" in s for s in session.statements) == bool(extract)
     assert ("is missing" in caplog.text) == (extract is None)
