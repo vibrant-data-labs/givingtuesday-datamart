@@ -73,30 +73,42 @@ PERSON_CANONICAL_TABLE = "public.person_canonical"
 ORG_PERSON_ROLE_TABLE = "public.org_person_role"
 SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 
-# Filter for rows of the raw ``public.schedule_o`` that are the continuation
-# of Form 990 / 990-EZ **Part III** — Statement of Program Service
-# Accomplishments. The ``sidfalrdesc`` column carries a free-form pointer
-# back to the originating form section, and real data spans many shapes:
-#   "FORM 990, PART III, LINE 4A"
-#   "FORM 990-EZ, PART III"
-#   "FORM 990, PAGE 2, PART III, LINE 4D"
-#   "Form 990, Part III, Line 4d: Other Program Services Description"
-#   "990 PAGE 2 PART 3"            (bare "990", arabic numeral, no punctuation)
+# Which Schedule O notes continue Form 990 / 990-EZ **Part III** (Statement of
+# Program Service Accomplishments). ``sidfalrdesc`` is a free-form pointer the
+# filer's software writes, and it often leaves the form's name out:
+#   "FORM 990, PART III, LINE 4A"      "990 PAGE 2 PART 3"
+#   "Part III Line 4"                  "PART3, LINE1"
+#   "Pt III, Line 31"                  "PTIII,Line 28"
+# So "990" is not required: in a 0.5% sample (2026-12-22) that dropped 11% of
+# the Part III notes, and none of the 50 read belonged to another schedule.
+# What marks another schedule's Part III is its name, in full or abbreviated
+# ("Schedule A, Part III", "SCH A PART III LINE 2"). Schedule O itself is not
+# "another schedule": it is where these notes live.
 #
-# The filter has three conjuncts, each using PG's case-insensitive regex
-# operator ``~*`` with word-boundary anchors (``\m`` = start-of-word,
-# ``\M`` = end-of-word) so we don't mis-match ``19904``/``PART 30``/``PART 3A``:
-#   1. ``\m990\M``                — "990" anywhere as a whole word
-#   2. ``\mpart\s*(iii|3)\M``     — "PART III" or "PART 3" with optional space
-#   3. ``!~* '\mschedule\s+[a-z]\M'`` — exclude continuations of *other*
-#      schedules' Part III (e.g. "SCHEDULE A, PART III") which are not
-#      program-service-accomplishments and shouldn't feed FTS.
-# Raw string literal so Python doesn't interpret the backslashes.
+# The patterns stay inside the syntax Postgres and Python's ``re`` read alike
+# (lookarounds, not ``\m`` / ``\M``), so the unit tests run the very strings
+# the build runs. No ``(?:`` either: SQLAlchemy would take ``:x`` for a bind.
+PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|3)(?![a-z0-9])"
+OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])sch(edules?|ed)?[.\s-]*[a-np-z](?![a-z0-9])"
 SCHEDULE_O_PART_III_FILTER = (
-    r"sidfalrdesc ~* '\m990\M'"
-    r" AND sidfalrdesc ~* '\mpart\s*(iii|3)\M'"
-    r" AND sidfalrdesc !~* '\mschedule\s+[a-z]\M'"
+    f"sidfalrdesc ~* '{PART_III_PATTERN}' AND sidfalrdesc !~* '{OTHER_SCHEDULE_PATTERN}'"
 )
+# Everything that could be meant as Part III, matched loosely on purpose
+# ("PART 111", "PART lll", "PART THREE", "PARTIIIL4", "SCH A PART III"). The
+# build reads these rows and logs the ones the filter turns away. It must
+# match every label ``PART_III_PATTERN`` matches.
+PART_III_LOOSE_PATTERN = r"(part|(?<![a-z])pt)[^a-z0-9]*(iii|lll|111|3|three)"
+
+# Some filers' software stores one printed line per row. A run of consecutive
+# notes of one filing under one label is rejoined when it looks like wrapped
+# print: every row at most PRINTED_LINE_MAX characters, the widest at least
+# PRINTED_WIDTH_MIN, and at least a quarter of its line breaks fall where the
+# next word would not have fitted (``_joined_lines_sql``).
+PRINTED_LINE_MAX = 120
+PRINTED_WIDTH_MIN = 45
+
+# The IRS extract's copy of the notes, which keeps their order in the filing.
+IRS_SCHEDULE_O_TABLE = "irs_extract.schedule_o"
 
 # The English Postgres FTS configuration. Matches the vast majority of IRS
 # nonprofit text. A future enhancement could pick per-row based on a language
@@ -268,29 +280,197 @@ def latest_successful_run_ids(connection=None) -> dict[str, str | None]:
     return latest
 
 
-def _build_schedule_o_part_iii(session) -> int:
-    """DROP + CREATE public.schedule_o_part_iii as a filtered view-like table.
+def _part_iii_candidates_sql(source: str = "public.schedule_o") -> str:
+    """Every non-empty note whose label could mean Part III, with the filter's
+    verdict (``_kept``), the row's physical place and the return's object id."""
+    return f"""
+        SELECT s.*,
+               ({SCHEDULE_O_PART_III_FILTER})                    AS _kept,
+               split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint AS _block,
+               split_part(btrim(s.ctid::text, '()'), ',', 2)::int    AS _slot,
+               substring(s.url from '([0-9]+)_public')           AS _object_id
+        FROM {source} s
+        WHERE s.sidfalrdesc ~* '{PART_III_LOOSE_PATTERN}'
+          AND COALESCE(s.supinfdetexp, '') <> ''"""
 
-    The raw ``public.schedule_o`` is ~29M rows, mostly Part VI governance
-    narrative that we don't want in the FTS surface. Rebuilding this subset
-    as its own materialized table lets both ``nonprofit_text`` and future
-    profile views depend on the clean slice without re-filtering 29M rows
-    on every query. Preserves the same columns as ``schedule_o`` (including
-    lineage) so downstream consumers can treat it as a drop-in replacement.
+
+def _repeated_labels_sql(candidates: str) -> str:
+    """The kept notes short enough to be a printed line, where the filing has
+    several under one label: the only rows that can need joining. ``_nth``
+    numbers identical notes, to pair them one to one with the extract's."""
+    return f"""
+        SELECT filerein, url, sidfalrdesc, supinfdetexp, _source_version, _object_id, _block, _slot,
+               ROW_NUMBER() OVER (PARTITION BY filerein, url, sidfalrdesc, supinfdetexp
+                                  ORDER BY _block, _slot) AS _nth
+        FROM (
+            SELECT c.*, COUNT(*) OVER (PARTITION BY filerein, url, sidfalrdesc) AS _n
+            FROM {candidates} c
+            WHERE _kept AND LENGTH(TRIM(supinfdetexp)) BETWEEN 1 AND {PRINTED_LINE_MAX}
+        ) t
+        WHERE _n > 1"""
+
+
+def _joined_lines_sql(lines: str, irs: str | None) -> str:
+    """One row per note that belongs to a run of printed lines: the run's
+    first note carries the joined ``_text``, the others NULL.
+
+    Order within a filing, best evidence first:
+
+    * ``group_ordinal`` of ``irs`` (the note's position in the IRS XML), for
+      a filing our patch put in staging. Guaranteed.
+    * Otherwise the row's physical place. GT's file lists notes in XML order
+      and COPY appends them, but Postgres promises no such order and a row
+      can land in space left on an earlier page. So it is used only between
+      rows stored directly one after the other: a displaced row ends the run
+      and stays a note of its own.
+
+    Runs are joined with one space, so a phrase that crosses a line break
+    reads and searches as written. Copies of one filing under two urls are
+    joined separately and come out identical, for ``nonprofit_text``'s
+    DISTINCT to collapse.
+
+    Plain window SQL without regular expressions, so that the unit tests can
+    run it on DuckDB.
+    """
+    ordinals = f"""
+            SELECT object_id, sidfalrdesc, supinfdetexp, group_ordinal,
+                   ROW_NUMBER() OVER (PARTITION BY object_id, sidfalrdesc, supinfdetexp
+                                      ORDER BY group_ordinal) AS _nth
+            FROM {irs}
+            WHERE object_id IN (SELECT _object_id FROM {lines} WHERE _source_version LIKE 'irs:%')
+    """ if irs else """
+            SELECT NULL AS object_id, NULL AS sidfalrdesc, NULL AS supinfdetexp,
+                   NULL::int AS group_ordinal, NULL::int AS _nth WHERE false
+    """
+    return f"""
+        WITH ordinals AS ({ordinals}),
+        placed AS (
+            -- An ordinal counts only when every line under the label has
+            -- one: half a run in one order and half in another is no order.
+            SELECT l.filerein, l.url, l.sidfalrdesc, TRIM(l.supinfdetexp) AS txt, l._block, l._slot,
+                   o.group_ordinal,
+                   COUNT(*) OVER g = COUNT(o.group_ordinal) OVER g AS from_xml
+            FROM {lines} l
+            LEFT JOIN ordinals o
+              ON l._source_version LIKE 'irs:%'
+             AND o.object_id = l._object_id AND o.sidfalrdesc = l.sidfalrdesc
+             AND o.supinfdetexp = l.supinfdetexp AND o._nth = l._nth
+            WINDOW g AS (PARTITION BY l.filerein, l.url, l.sidfalrdesc)
+        ),
+        stepped AS (
+            SELECT *,
+                   CASE WHEN from_xml THEN group_ordinal = LAG(group_ordinal) OVER w + 1
+                        ELSE (_block = LAG(_block) OVER w AND _slot = LAG(_slot) OVER w + 1)
+                          OR (_block = LAG(_block) OVER w + 1 AND _slot = 1)
+                   END AS follows,
+                   ROW_NUMBER() OVER w AS pos
+            FROM placed
+            WINDOW w AS (PARTITION BY filerein, url, sidfalrdesc
+                         ORDER BY CASE WHEN from_xml THEN group_ordinal END, _block, _slot)
+        ),
+        numbered AS (
+            SELECT *, SUM(CASE WHEN follows THEN 0 ELSE 1 END) OVER (
+                          PARTITION BY filerein, url, sidfalrdesc ORDER BY pos) AS run
+            FROM stepped
+        ),
+        in_runs AS (
+            SELECT *,
+                   MAX(LENGTH(txt)) OVER (PARTITION BY filerein, url, sidfalrdesc, run) AS width,
+                   LEAD(txt)            OVER r AS next_txt,
+                   FIRST_VALUE(_block)  OVER r AS head_block,
+                   FIRST_VALUE(_slot)   OVER r AS head_slot
+            FROM numbered
+            WINDOW r AS (PARTITION BY filerein, url, sidfalrdesc, run ORDER BY pos)
+        ),
+        joined AS (
+            SELECT head_block, head_slot, STRING_AGG(txt, ' ' ORDER BY pos) AS txt, COUNT(*) AS n
+            FROM in_runs
+            GROUP BY head_block, head_slot
+            HAVING COUNT(*) > 1 AND MAX(width) >= {PRINTED_WIDTH_MIN}
+               -- A wrapped break: the next word would not have fitted, the
+               -- line does not end a sentence or a figure, and the next line
+               -- does not open with the same words (a list of like items,
+               -- "Program Service Expenses 249, ...").
+               AND 4 * SUM(CASE WHEN LENGTH(txt) + 1 + LENGTH(SPLIT_PART(next_txt, ' ', 1)) > width
+                                 AND RIGHT(txt, 1) NOT IN ('.', '!', '?', ':', ';', '0', '1', '2', '3',
+                                                           '4', '5', '6', '7', '8', '9')
+                                 AND LEFT(txt, 8) <> LEFT(next_txt, 8)
+                                THEN 1 ELSE 0 END) >= GREATEST(COUNT(*) - 1, 1)
+        )
+        SELECT i._block, i._slot, i.from_xml AS _from_xml, j.n AS _n_lines,
+               CASE WHEN i._block = i.head_block AND i._slot = i.head_slot THEN j.txt END AS _text
+        FROM in_runs i JOIN joined j ON j.head_block = i.head_block AND j.head_slot = i.head_slot"""
+
+
+def _part_iii_notes_sql(candidates: str, joined: str, columns: list[str]) -> str:
+    """The kept notes in staging's own columns, each run of printed lines as
+    one note, plus ``lines_joined``: how many rows of ``schedule_o`` it holds."""
+    picked = ", ".join(
+        f"COALESCE(j._text, c.{c}) AS {c}" if c == "supinfdetexp" else f"c.{c}" for c in columns)
+    return f"""
+        SELECT {picked}, COALESCE(j._n_lines, 1)::int AS lines_joined
+        FROM {candidates} c
+        LEFT JOIN {joined} j ON j._block = c._block AND j._slot = c._slot
+        WHERE c._kept AND (j._block IS NULL OR j._text IS NOT NULL)"""
+
+
+def _log_rejected_part_iii(session, candidates: str) -> None:
+    """Log the Part III-looking notes the filter turned away, by label, so a
+    spelling it does not know shows up in the build's log."""
+    rows = session.execute(text(f"""
+        SELECT UPPER(BTRIM(sidfalrdesc)) AS label, COUNT(*) AS n, SUM(COUNT(*)) OVER () AS total
+        FROM {candidates} WHERE NOT _kept GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 15
+    """)).all()
+    logger.info(
+        "%s: %s Part III-looking notes rejected by label; most common: %s",
+        SCHEDULE_O_PART_III_TABLE, f"{int(rows[0].total) if rows else 0:,}",
+        "; ".join(f"{r.label[:80]!r} x{r.n:,}" for r in rows) or "none",
+    )
+
+
+def _build_schedule_o_part_iii(session) -> int:
+    """DROP + CREATE public.schedule_o_part_iii: the Part III notes of
+    ``public.schedule_o``, printed lines rejoined.
+
+    The raw table is ~34M rows / 26 GB, mostly Part VI governance narrative
+    that we don't want in the FTS surface. It is read once, into a temp table
+    of every Part III-looking note (about the size of the result); the
+    rejected-label log, the line joining and the result all read that.
+    Keeps ``schedule_o``'s columns (lineage included; a joined note carries
+    its first row's) and adds ``lines_joined``.
     """
     logger.info("Building %s…", SCHEDULE_O_PART_III_TABLE)
-    session.execute(text(f"DROP TABLE IF EXISTS {SCHEDULE_O_PART_III_TABLE}"))
-    session.execute(
-        text(
-            f"""
-            CREATE TABLE {SCHEDULE_O_PART_III_TABLE} AS
-            SELECT *
-            FROM public.schedule_o
-            WHERE {SCHEDULE_O_PART_III_FILTER}
-              AND COALESCE(supinfdetexp, '') <> ''
-            """
-        )
+    columns = list(session.execute(text("SELECT * FROM public.schedule_o LIMIT 0")).keys())
+    irs = session.execute(text(f"SELECT to_regclass('{IRS_SCHEDULE_O_TABLE}')")).scalar()
+    if irs is None:
+        logger.warning("%s is missing: printed lines are ordered by physical row order only",
+                       IRS_SCHEDULE_O_TABLE)
+
+    def temp(name: str, sql: str) -> None:
+        session.execute(text(f"DROP TABLE IF EXISTS pg_temp.{name}"))
+        session.execute(text(f"CREATE TEMP TABLE {name} ON COMMIT DROP AS {sql}"))
+        session.execute(text(f"ANALYZE pg_temp.{name}"))
+
+    temp("so3_candidates", _part_iii_candidates_sql())
+    _log_rejected_part_iii(session, "pg_temp.so3_candidates")
+    temp("so3_lines", _repeated_labels_sql("pg_temp.so3_candidates"))
+    temp("so3_joined", _joined_lines_sql("pg_temp.so3_lines", IRS_SCHEDULE_O_TABLE if irs else None))
+    runs = session.execute(text("""
+        SELECT COUNT(*) AS lines, COUNT(_text) AS notes,
+               COUNT(_text) FILTER (WHERE _from_xml) AS from_xml
+        FROM pg_temp.so3_joined""")).one()
+    logger.info(
+        "%s: %s printed lines rejoined into %s notes (%s in XML order, %s in physical row order)",
+        SCHEDULE_O_PART_III_TABLE, f"{runs.lines:,}", f"{runs.notes:,}", f"{runs.from_xml:,}",
+        f"{runs.notes - runs.from_xml:,}",
     )
+
+    session.execute(text(f"DROP TABLE IF EXISTS {SCHEDULE_O_PART_III_TABLE}"))
+    session.execute(text(
+        f"CREATE TABLE {SCHEDULE_O_PART_III_TABLE} AS "
+        + _part_iii_notes_sql("pg_temp.so3_candidates", "pg_temp.so3_joined", columns)))
+    for name in ("so3_candidates", "so3_lines", "so3_joined"):
+        session.execute(text(f"DROP TABLE pg_temp.{name}"))
     # Index on (filerein) so per-EIN joins from nonprofit_text and profile
     # lookups scan only that EIN's narratives rather than the whole table.
     session.execute(
@@ -546,7 +726,10 @@ def _build_nonprofit_text(session) -> int:
     mission + program activities 1/2/3 + Schedule O Part III narrative +
     990-EZ Part III accomplishments and primary exempt purpose.
     Plain ``DISTINCT`` collapses byte-identical snippets within that
-    filing (e.g. mission pasted verbatim into Schedule O).
+    filing (e.g. mission pasted verbatim into Schedule O). Snippets are
+    joined in alphabetical order, a stable order and not the filing's; text
+    a filer stored one printed line per row arrives here already whole
+    (``_joined_lines_sql``).
 
     "Latest filing" = strict latest taxyear per EIN. ``DENSE_RANK`` over
     ``(ein ORDER BY taxyear DESC NULLS LAST)`` partitions to ``yr_rank = 1``;
