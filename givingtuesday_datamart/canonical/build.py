@@ -85,17 +85,23 @@ SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 # the Part III notes, and none of the 50 read belonged to another schedule.
 # What marks another schedule's Part III is its name, in full or abbreviated
 # ("Schedule A, Part III", "SCH A PART III LINE 2"). Schedule O itself is not
-# "another schedule": it is where these notes live. Another form's Part III
-# ("FORM 990T PART III", "FORM 1023 PART III") is turned away by its number.
+# "another schedule": it is where these notes live.
+# Another form's Part III is turned away too: 990-T anywhere in the label
+# ("PART III LINE 42 OF FORM 990T"), and a four-digit form (or 926) named
+# before the part ("FORM 4797 PART III"); behind it, the form is what the note
+# is about ("PART III, LINE 4A: FORM 1040 PREPARATION"). Other three-digit
+# numbers are 990 mistyped: "FORM 900", "FORM 909" and "FORM 940-EZ" all head
+# program notes. A bare "1023 PART III" would pass; 108,861 notes read for
+# this (2026-12-22) hold none.
 #
 # The patterns stay inside the syntax Postgres and Python's ``re`` read alike
 # (lookarounds, not ``\m`` / ``\M``), so the unit tests run the very strings
 # the build runs. No ``(?:`` either: SQLAlchemy would take ``:x`` for a bind.
 PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|lll|111|3|three)((?![a-z0-9])|(?=l(ine)?[.\s]*[0-9]))"
-OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])sch(edules?|ed)?[.\s-]*[a-np-z](?![a-z0-9])"
+OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])(sch(edules?|ed)?|shedules?)[^a-z0-9]*[a-np-z](?![a-z0-9])"
 OTHER_FORM_PATTERN = (
     r"(?<![a-z0-9])(990[\s-]*t(?![a-z0-9])"
-    r"|form[\s-]*(926|1023|1024|1041|1065|1120|4562|4720|5471|5500|5768|8865|8868|8886)(?![0-9]))"
+    r"|forms?[^a-z0-9]*((no|number)[^a-z0-9]*)?(926|(?!99)[0-9]{4})(?![0-9]).*" + PART_III_PATTERN + ")"
 )
 SCHEDULE_O_PART_III_FILTER = (
     f"sidfalrdesc ~* '{PART_III_PATTERN}' AND sidfalrdesc !~* '{OTHER_SCHEDULE_PATTERN}'"
@@ -292,19 +298,21 @@ def _part_iii_candidates_sql(source: str = "public.schedule_o") -> str:
     """Every non-empty note whose label could mean Part III, with the filter's
     verdict (``_kept``), the row's physical place and the return's object id.
 
-    ``_ends_page``: no row in the next slot, so the row after it is the first
-    of the next page. A scalar subquery, which Postgres runs as a fetch by
-    ``ctid`` on the page the scan is reading; as ``NOT EXISTS`` it could
-    become a join over a second full scan."""
+    ``_ends_page``: no row after it on its page, so the next one is the first
+    of the next page. It looks at the whole rest of the page, because the IRS
+    patch deletes rows and an empty slot can have others behind it. Postgres
+    runs it as a TID range scan of the page the outer scan is reading. It is a
+    ``COUNT`` on purpose: as ``NOT EXISTS`` it could become a join over a
+    second full scan, and under a ``LIMIT`` a full scan can look cheap."""
     return f"""
         SELECT s.*,
                ({SCHEDULE_O_PART_III_FILTER})                    AS _kept,
                split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint AS _block,
                split_part(btrim(s.ctid::text, '()'), ',', 2)::int    AS _slot,
-               (SELECT true FROM public.schedule_o n
-                WHERE n.ctid = ('(' || split_part(btrim(s.ctid::text, '()'), ',', 1) || ','
-                                || split_part(btrim(s.ctid::text, '()'), ',', 2)::int + 1 || ')')::tid
-               ) IS NULL                                         AS _ends_page,
+               (SELECT COUNT(*) FROM public.schedule_o n
+                WHERE n.ctid > s.ctid
+                  AND n.ctid < ('(' || split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint + 1 || ',0)')::tid
+               ) = 0                                             AS _ends_page,
                substring(s.url from '([0-9]+)_public')           AS _object_id
         FROM {source} s
         WHERE s.sidfalrdesc ~* '{PART_III_LOOSE_PATTERN}'

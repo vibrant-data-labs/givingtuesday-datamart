@@ -228,8 +228,9 @@ Run this after a successful `refresh`. It rebuilds:
   case-insensitive regex on `sidfalrdesc`: "Part III" / "Part 3" /
   "Pt III" (also typed "Part 111" or "Part Three"), with or without "990",
   unless the label names another schedule ("Schedule A, Part III", "SCH A
-  PART III") or another form ("FORM 990T PART III"). The build logs how
-  many Part III-looking notes it rejected and their most common labels.
+  PART III") or another form ("FORM 990T PART III", "FORM 1023 PART III").
+  The build logs how many Part III-looking notes it rejected and their most
+  common labels.
   Where a filer's software stored one printed line per row, the lines are
   rejoined into one note; `lines_joined` says how many `schedule_o` rows a
   note holds (1 = as filed), and a joined note carries its first row's
