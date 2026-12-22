@@ -85,15 +85,21 @@ SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 # the Part III notes, and none of the 50 read belonged to another schedule.
 # What marks another schedule's Part III is its name, in full or abbreviated
 # ("Schedule A, Part III", "SCH A PART III LINE 2"). Schedule O itself is not
-# "another schedule": it is where these notes live.
+# "another schedule": it is where these notes live. Another form's Part III
+# ("FORM 990T PART III", "FORM 1023 PART III") is turned away by its number.
 #
 # The patterns stay inside the syntax Postgres and Python's ``re`` read alike
 # (lookarounds, not ``\m`` / ``\M``), so the unit tests run the very strings
 # the build runs. No ``(?:`` either: SQLAlchemy would take ``:x`` for a bind.
 PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|lll|111|3|three)((?![a-z0-9])|(?=l(ine)?[.\s]*[0-9]))"
 OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])sch(edules?|ed)?[.\s-]*[a-np-z](?![a-z0-9])"
+OTHER_FORM_PATTERN = (
+    r"(?<![a-z0-9])(990[\s-]*t(?![a-z0-9])"
+    r"|form[\s-]*(926|1023|1024|1041|1065|1120|4562|4720|5471|5500|5768|8865|8868|8886)(?![0-9]))"
+)
 SCHEDULE_O_PART_III_FILTER = (
     f"sidfalrdesc ~* '{PART_III_PATTERN}' AND sidfalrdesc !~* '{OTHER_SCHEDULE_PATTERN}'"
+    f" AND sidfalrdesc !~* '{OTHER_FORM_PATTERN}'"
 )
 # Everything that could be meant as Part III, matched loosely on purpose
 # ("PART-III", "PART IIIA", "PART 30", "SCH A PART III"). The
@@ -284,12 +290,21 @@ def latest_successful_run_ids(connection=None) -> dict[str, str | None]:
 
 def _part_iii_candidates_sql(source: str = "public.schedule_o") -> str:
     """Every non-empty note whose label could mean Part III, with the filter's
-    verdict (``_kept``), the row's physical place and the return's object id."""
+    verdict (``_kept``), the row's physical place and the return's object id.
+
+    ``_ends_page``: no row in the next slot, so the row after it is the first
+    of the next page. A scalar subquery, which Postgres runs as a fetch by
+    ``ctid`` on the page the scan is reading; as ``NOT EXISTS`` it could
+    become a join over a second full scan."""
     return f"""
         SELECT s.*,
                ({SCHEDULE_O_PART_III_FILTER})                    AS _kept,
                split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint AS _block,
                split_part(btrim(s.ctid::text, '()'), ',', 2)::int    AS _slot,
+               (SELECT true FROM public.schedule_o n
+                WHERE n.ctid = ('(' || split_part(btrim(s.ctid::text, '()'), ',', 1) || ','
+                                || split_part(btrim(s.ctid::text, '()'), ',', 2)::int + 1 || ')')::tid
+               ) IS NULL                                         AS _ends_page,
                substring(s.url from '([0-9]+)_public')           AS _object_id
         FROM {source} s
         WHERE s.sidfalrdesc ~* '{PART_III_LOOSE_PATTERN}'
@@ -301,7 +316,7 @@ def _repeated_labels_sql(candidates: str) -> str:
     several under one label: the only rows that can need joining. ``_nth``
     numbers identical notes, to pair them one to one with the extract's."""
     return f"""
-        SELECT filerein, url, sidfalrdesc, supinfdetexp, _source_version, _object_id, _block, _slot,
+        SELECT filerein, url, sidfalrdesc, supinfdetexp, _source_version, _object_id, _block, _slot, _ends_page,
                ROW_NUMBER() OVER (PARTITION BY filerein, url, sidfalrdesc, supinfdetexp
                                   ORDER BY _block, _slot) AS _nth
         FROM (
@@ -349,7 +364,7 @@ def _joined_lines_sql(lines: str, irs: str | None) -> str:
         placed AS (
             -- An ordinal counts only when every line under the label has
             -- one: half a run in one order and half in another is no order.
-            SELECT l.filerein, l.url, l.sidfalrdesc, TRIM(l.supinfdetexp) AS txt, l._block, l._slot,
+            SELECT l.filerein, l.url, l.sidfalrdesc, TRIM(l.supinfdetexp) AS txt, l._block, l._slot, l._ends_page,
                    o.group_ordinal,
                    COUNT(*) OVER g = COUNT(o.group_ordinal) OVER g AS from_xml
             FROM {lines} l
@@ -363,7 +378,7 @@ def _joined_lines_sql(lines: str, irs: str | None) -> str:
             SELECT *,
                    CASE WHEN from_xml THEN group_ordinal = LAG(group_ordinal) OVER w + 1
                         ELSE (_block = LAG(_block) OVER w AND _slot = LAG(_slot) OVER w + 1)
-                          OR (_block = LAG(_block) OVER w + 1 AND _slot = 1)
+                          OR (_block = LAG(_block) OVER w + 1 AND _slot = 1 AND LAG(_ends_page) OVER w)
                    END AS follows,
                    ROW_NUMBER() OVER w AS pos
             FROM placed

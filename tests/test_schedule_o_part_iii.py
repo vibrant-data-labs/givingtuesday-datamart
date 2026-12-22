@@ -17,7 +17,8 @@ from givingtuesday_datamart.canonical import build as cb
 def kept(label: str) -> bool:
     """``SCHEDULE_O_PART_III_FILTER``, by Python's ``re``."""
     return bool(re.search(cb.PART_III_PATTERN, label, re.I)
-                and not re.search(cb.OTHER_SCHEDULE_PATTERN, label, re.I))
+                and not re.search(cb.OTHER_SCHEDULE_PATTERN, label, re.I)
+                and not re.search(cb.OTHER_FORM_PATTERN, label, re.I))
 
 
 PART_III = (
@@ -29,11 +30,14 @@ PART_III = (
     "FORM 990 PART 111 LINE 4A", "PART111,LINE 28", "990 EZ PART lll PRIMARY EXEMPT PURPOSE", "PART THREE LINE 28",
     "PARTIIIL4", "CoreFormPartIII_PartIIILine4d Description of other program services",
     "Schedule O, Part III, Line 4d", "FORM 990 SCH O PART III", "Part III, schedule of programs",
+    "FORM 990 THE PART III", "Form 990-PF, Part III", "FORM 990 PART III 1023 MEALS SERVED",
 )
 NOT_PART_III = (
     "Schedule A, Part III", "SCHEDULE A PART III LINE 12", "FORM 990, SCHEDULE G, PART III",
     "SCH A PART III LINE 2", "Sch A, Part III, Line 2 & Line 3", "FORM 990 SCHED. A PART III SECTION A",
     "Sch. F, Part III", "SCH-D PART III", "Form 990, Part III, Section Sch I, Line 4e", "Schedule I, Pt III, Col (b)",
+    "FORM 990T PART III 18 990T PART III LINE 18", "990-T PART III", "FORM 1023 PART III", "Form 1023-EZ, Part III",
+    "FORM 4562 PART III", "FORM 8868, PART III",
 )
 NOT_EVEN_NEAR = (
     "FORM 990, PART II", "Part VIII, Line 1", "FORM 990, PART VI, SECTION B, LINE 11B", "PART XIII", "Pt II, Line 24",
@@ -64,7 +68,7 @@ def test_the_loose_pattern_leaves_the_rest_alone(label):
 
 
 def test_the_patterns_hold_nothing_sqlalchemy_or_the_quotes_would_change():
-    for pattern in (cb.PART_III_PATTERN, cb.OTHER_SCHEDULE_PATTERN, cb.PART_III_LOOSE_PATTERN):
+    for pattern in (cb.PART_III_PATTERN, cb.OTHER_SCHEDULE_PATTERN, cb.OTHER_FORM_PATTERN, cb.PART_III_LOOSE_PATTERN):
         assert not re.search(r"['%:]|\\[mMyb]", pattern)
 
 
@@ -79,11 +83,12 @@ WRAPPED = [
 LABEL = "Part III Line 4"
 
 
-def note(text, slot, *, ordinal=None, label=LABEL, url="u1", ein="1", version="2026_06_25", kept=True, block=7):
+def note(text, slot, *, ordinal=None, label=LABEL, url="u1", ein="1", version="2026_06_25", kept=True, block=7,
+         ends_page=False):
     """A candidate row; with ``ordinal`` it came from the IRS extract."""
     return dict(filerein=ein, url=url, sidfalrdesc=label, supinfdetexp=text, taxyear="2025",
                 _source_version="irs:2026_01A" if ordinal is not None else version, _kept=kept,
-                _block=block, _slot=slot, _object_id=url, ordinal=ordinal)
+                _block=block, _slot=slot, _ends_page=ends_page, _object_id=url, ordinal=ordinal)
 
 
 def build(rows, irs=True):
@@ -91,7 +96,8 @@ def build(rows, irs=True):
     duckdb = pytest.importorskip("duckdb")
     db = duckdb.connect()
     db.execute("""CREATE TABLE candidates (filerein text, url text, sidfalrdesc text, supinfdetexp text,
-                  taxyear text, _source_version text, _kept bool, _block bigint, _slot int, _object_id text)""")
+                  taxyear text, _source_version text, _kept bool, _block bigint, _slot int, _ends_page bool,
+                  _object_id text)""")
     db.execute("CREATE TABLE irs (object_id text, sidfalrdesc text, supinfdetexp text, group_ordinal int)")
     for r in rows:
         r = dict(r)
@@ -112,8 +118,13 @@ def test_printed_lines_become_one_note_in_physical_order():
 
 
 def test_a_run_goes_on_over_a_page_boundary():
-    rows = [note(t, s, block=b) for t, (b, s) in zip(WRAPPED, ((7, 18), (7, 19), (8, 1), (8, 2)))]
+    rows = [note(t, s, block=b, ends_page=s == 19) for t, (b, s) in zip(WRAPPED, ((7, 18), (7, 19), (8, 1), (8, 2)))]
     assert build(rows) == [(" ".join(WRAPPED), 4)]
+
+
+def test_a_run_ends_where_other_notes_fill_the_rest_of_the_page():
+    rows = [note(t, s, block=b) for t, (b, s) in zip(WRAPPED, ((7, 9), (7, 10), (8, 1), (8, 2)))]
+    assert build(rows) == sorted([(" ".join(WRAPPED[:2]), 2), (" ".join(WRAPPED[2:]), 2)])
 
 
 def test_the_extracts_ordinal_wins_over_the_physical_order():

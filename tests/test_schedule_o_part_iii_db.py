@@ -66,14 +66,15 @@ def test_postgres_reads_the_patterns_as_python_does(session):
         GROUP BY 1, 2, 3""")).all()
     for r in rows:
         assert r.new == bool(re.search(cb.PART_III_PATTERN, r.label, re.I)
-                             and not re.search(cb.OTHER_SCHEDULE_PATTERN, r.label, re.I)), r.label
+                             and not re.search(cb.OTHER_SCHEDULE_PATTERN, r.label, re.I)
+                             and not re.search(cb.OTHER_FORM_PATTERN, r.label, re.I)), r.label
         assert not r.new or re.search(cb.PART_III_LOOSE_PATTERN, r.label, re.I), r.label
     old = sum(r.n for r in rows if r.old)
     new = sum(r.n for r in rows if r.new)
     lost = [(r.label, r.n) for r in rows if r.old and not r.new]
     print(f"\n{len(rows):,} labels; notes kept {old:,} -> {new:,} ({new / old - 1:+.1%}); no longer kept: {lost}")
     assert new > old
-    assert all(re.search(cb.OTHER_SCHEDULE_PATTERN, label, re.I) for label, _ in lost)
+    assert all(re.search(f"{cb.OTHER_SCHEDULE_PATTERN}|{cb.OTHER_FORM_PATTERN}", label, re.I) for label, _ in lost)
 
 
 def test_the_sample_changes_only_where_lines_are_joined(session):

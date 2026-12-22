@@ -226,8 +226,9 @@ Run this after a successful `refresh`. It rebuilds:
 - `public.schedule_o_part_iii` — Schedule O rows filtered to Form
   990 / 990-EZ Part III continuation narratives only, via a
   case-insensitive regex on `sidfalrdesc`: "Part III" / "Part 3" /
-  "Pt III" (also typed "Part 111" or "Part Three"), with or without "990", unless the label names another
-  schedule ("Schedule A, Part III", "SCH A PART III"). The build logs how
+  "Pt III" (also typed "Part 111" or "Part Three"), with or without "990",
+  unless the label names another schedule ("Schedule A, Part III", "SCH A
+  PART III") or another form ("FORM 990T PART III"). The build logs how
   many Part III-looking notes it rejected and their most common labels.
   Where a filer's software stored one printed line per row, the lines are
   rejoined into one note; `lines_joined` says how many `schedule_o` rows a
