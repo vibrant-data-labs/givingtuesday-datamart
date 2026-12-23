@@ -151,6 +151,38 @@ These run as a rolling backlog once Phases 1–2 make iteration safe.
 | Matching checkpoints | Lineage-keyed S3 prefix `pg_<v>/bf_<v>/` | Re-ingesting either source rotates the prefix; old chunks can't be silently reused against new data. |
 | Resume reader | Direct boto3 → BytesIO → pyarrow (not fsspec) | Measured 472 chunks/sec on EC2 with 31 workers vs. 4.35/sec via the fsspec path; pool size tuned to `max_workers + 16` so connections don't bottleneck. JSON-column decode preserved per the pqc contract. |
 | Build lineage | `datamart_meta.canonical_builds` (build_kind discriminator) | Records which source `ingest_run_id`s fed each canonical/matching build. Consumers can detect staleness without re-deriving. |
+| Schedule O Part III labels *(2026-12-22)* | "Part III" / "Part 3" / "Pt III" in `sidfalrdesc`, also typed "Part 111", "Part lll", "Part Three" or run into the line ("PARTIIIL4"), no "990" needed, unless the label names another schedule or another form (990-T, or a four-digit form named before the part) | The "990" requirement dropped 730 of 6,535 Part III notes in a 0.5% sample (11%); 50 were read and none belonged to another schedule. The build logs the labels it rejects, read from the one scan it already makes. Notes labelled only "FORM 990 - ORGANIZATION'S MISSION" are not Part III by label and stay out. Other three-digit form numbers ("FORM 900", "FORM 940-EZ") are 990 mistyped and stay in. A label that names neither its form nor its schedule passes: "OTHER INCOME (PART II, LINE 10 OR PART III, LINE 12)" is Schedule A, 1 note in 108,861. |
+| Printed lines in Schedule O *(2026-12-22)* | Rejoined in `schedule_o_part_iii`, per filing and label, in filing order (`_joined_lines_sql`) | About 0.5% of filings with Part III notes store one printed line per row; `nonprofit_text` sorts snippets alphabetically, which scrambled them. See "Order of Schedule O notes" below. |
+
+### Order of Schedule O notes *(2026-12-22)*
+
+`public.schedule_o` has no order column. What each source of order is worth:
+
+| Order from | Guarantee | Used |
+|---|---|---|
+| `irs_extract.schedule_o.group_ordinal` | The note's position in the IRS XML. Exact, but only for the batches we extracted (2024 on). | Yes, for rows stamped `irs:` |
+| Physical row order (`ctid`) | None from Postgres. In practice: GT's CSV lists notes in XML order (4,703 of 4,703 filings compared with our extract) and COPY appends them; our table follows the CSV on 1,635 of 1,639 pre-2024 filings. | Yes, for the rest, and only between adjacent rows or over a page break onto the next page's first row, so a displaced row stays a separate note instead of landing mid-paragraph |
+| A row number stamped at ingestion | Exact to GT's file. Needs a new lineage column on every staging table or a special case for this one, a reload of the 26 GB table and the patch after it. | No: it would only firm up pre-2024 filings, which `nonprofit_text` reads only for orgs with nothing newer |
+
+Known limits of the joining:
+
+- A run counts as wrapped print by a rule on line widths, not by a flag in
+  the filing. Some short lists are joined into one note, and wrapped text with
+  very uneven lines is left as filed.
+- A run goes on over a page break whatever else is stored at the end of the
+  page before. Among 656,262 notes that decided 56 breaks. In 36 the rows
+  between were other filings', put into leftover space, and the text went on
+  in 35 of them. In 20 they were the filing's own, so a joined note can skip
+  a piece there; the piece stays a note of its own. Ending the run at all
+  56 joined no more in total (13,750 line breaks against 13,760), so the check
+  for it came out again.
+- Lines join within one label only. Gulf of Alaska Keeper's 2025 text starts
+  under "Part III Line 4a" and goes on under "Part III Line 4", so the phrase
+  across those two labels is still cut.
+- Two versions of a filing collapse in `nonprofit_text` only when their joined
+  text is identical (both cases found in 162 org-years). If an amendment
+  changes one line, both notes are kept, as already happens to filings stored
+  as paragraphs.
 
 ## Critical files
 

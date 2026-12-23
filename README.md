@@ -50,7 +50,7 @@ A dedicated Postgres database, broken into four layers:
   columns for full-text search (`nonprofit_text` — `text_tsv_compact`
   for stemmed/relevance-ranked matching, `text_tsv_compact_simple` for
   exact-term matching); a filtered Schedule O Part III narrative table
-  (`schedule_o_part_iii`).
+  (`schedule_o_part_iii`, printed lines rejoined into whole notes).
 - **Matched grants** — `unioned_grants` is the consumer-facing grants
   table: 990-PF grants joined to their matched recipient EINs (via
   `grant_matching.py`) UNION'd with Schedule I grants. Indexed on both
@@ -224,8 +224,20 @@ Run this after a successful `refresh`. It rebuilds:
   private foundations the BMF lists with a 990-PF requirement but no
   filing in our data are added with `name_source = 'BMF'`.
 - `public.schedule_o_part_iii` — Schedule O rows filtered to Form
-  990 / 990-EZ Part III continuation narratives only, via
-  case-insensitive word-boundary regex on `sidfalrdesc`.
+  990 / 990-EZ Part III continuation narratives only, via a
+  case-insensitive regex on `sidfalrdesc`: "Part III" / "Part 3" /
+  "Pt III" (also typed "Part 111" or "Part Three"), with or without "990",
+  unless the label names another schedule ("Schedule A, Part III", "SCH A
+  PART III") or another form ("FORM 990T PART III", "FORM 1023 PART III").
+  The build logs how many Part III-looking notes it rejected and their most
+  common labels.
+  Where a filer's software stored one printed line per row, the lines are
+  rejoined into one note; `lines_joined` says how many `schedule_o` rows a
+  note holds (1 = as filed), and a joined note carries its first row's
+  lineage. The order comes from `irs_extract.schedule_o.group_ordinal` for
+  the filings our IRS patch loaded, and otherwise from physical row order,
+  which Postgres does not guarantee: there only rows stored one after
+  the other, or over a page break, are joined.
 
 The build records itself in `datamart_meta.canonical_builds` together
 with the `ingest_run_id` of every staging input — so a downstream
