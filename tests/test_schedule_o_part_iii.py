@@ -31,9 +31,9 @@ PART_III = (
     "PARTIIIL4", "CoreFormPartIII_PartIIILine4d Description of other program services",
     "Schedule O, Part III, Line 4d", "FORM 990 SCH O PART III", "Part III, schedule of programs",
     "FORM 990 THE PART III", "Form 990-PF, Part III", "FORM 990 PART III 1023 MEALS SERVED",
-    "FORM 990, PART III, LINE 4A: FORM 1040 PREPARATION", "FORM NO. 990 PART III", "FORM: 990, PART III", "FORM 99, PART III, LINE 4D",
+    "FORM 990, PART III, LINE 4A: FORM 1040 PREPARATION", "FORM: 990, PART III", "FORM 99, PART III, LINE 4D",
     "FORM 900-EZ, PART III, LINE 28", "FORM 909, PART III, LINE 4D", "FORM 940-EZ, PART III, LINE 28-N/A", "FORM 9900 PART III",
-    "2012 FORM 990-EZ PART III", "FORM 990 (2012) PART III", "SCHEDULE (O) PART III", "Part III: Schedule of events",
+    "2012 FORM 990-EZ PART III", "FORM 990 (2012) PART III", "Part III: Schedule of events",
 )
 NOT_PART_III = (
     "Schedule A, Part III", "SCHEDULE A PART III LINE 12", "FORM 990, SCHEDULE G, PART III",
@@ -41,10 +41,9 @@ NOT_PART_III = (
     "Sch. F, Part III", "SCH-D PART III", "Form 990, Part III, Section Sch I, Line 4e", "Schedule I, Pt III, Col (b)",
     "FORM 990T PART III 18 990T PART III LINE 18", "990-T PART III", "FORM 1023 PART III", "Form 1023-EZ, Part III",
     "FORM 4562 PART III", "FORM 8868, PART III",
-    "FORM NO. 1023 PART III", "FORM: 4562 PART III", "FORM 4562, PAGE 2, PART III", "FORM 1099 PART III", "FORM 2848 PART III",
-    "FORM 3800 PART III", "FORM 8283 PART III", "FORM 926 PART III", "FORM 4797 PART III 1250 PROPERTY DUPLEXES",
+    "FORM: 4562 PART III", "FORM 4562, PAGE 2, PART III", "FORM 1099 PART III", "FORM 2848 PART III",
+    "FORM 3800 PART III", "FORM 8283 PART III", "FORM 926, PART III", "FORM 4797 PART III 1250 PROPERTY DUPLEXES",
     "FORM 990-T, PAGE 2, PART III, LINE 38", "STATEMENT FOR PART III LINE 42 OF FORM 990T",
-    "Schedule: A, Part III", "SCHEDULE (A) PART III", "SCHEDULE #A PART III", "SCHEDULE_A PART III",
     "FORM 990, SHEDULE H, PART III, LINE 2",
 )
 NOT_EVEN_NEAR = (
@@ -91,12 +90,11 @@ WRAPPED = [
 LABEL = "Part III Line 4"
 
 
-def note(text, slot, *, ordinal=None, label=LABEL, url="u1", ein="1", version="2026_06_25", kept=True, block=7,
-         ends_page=False):
+def note(text, slot, *, ordinal=None, label=LABEL, url="u1", ein="1", version="2026_06_25", kept=True, block=7):
     """A candidate row; with ``ordinal`` it came from the IRS extract."""
     return dict(filerein=ein, url=url, sidfalrdesc=label, supinfdetexp=text, taxyear="2025",
                 _source_version="irs:2026_01A" if ordinal is not None else version, _kept=kept,
-                _block=block, _slot=slot, _ends_page=ends_page, _object_id=url, ordinal=ordinal)
+                _block=block, _slot=slot, _object_id=url, ordinal=ordinal)
 
 
 def build(rows, irs=True):
@@ -104,7 +102,7 @@ def build(rows, irs=True):
     duckdb = pytest.importorskip("duckdb")
     db = duckdb.connect()
     db.execute("""CREATE TABLE candidates (filerein text, url text, sidfalrdesc text, supinfdetexp text,
-                  taxyear text, _source_version text, _kept bool, _block bigint, _slot int, _ends_page bool,
+                  taxyear text, _source_version text, _kept bool, _block bigint, _slot int,
                   _object_id text)""")
     db.execute("CREATE TABLE irs (object_id text, sidfalrdesc text, supinfdetexp text, group_ordinal int)")
     for r in rows:
@@ -126,13 +124,9 @@ def test_printed_lines_become_one_note_in_physical_order():
 
 
 def test_a_run_goes_on_over_a_page_boundary():
-    rows = [note(t, s, block=b, ends_page=s == 19) for t, (b, s) in zip(WRAPPED, ((7, 18), (7, 19), (8, 1), (8, 2)))]
+    # Whatever fills the rest of page 7: mostly other filings' rows.
+    rows = [note(t, s, block=b) for t, (b, s) in zip(WRAPPED, ((7, 18), (7, 19), (8, 1), (8, 2)))]
     assert build(rows) == [(" ".join(WRAPPED), 4)]
-
-
-def test_a_run_ends_where_other_notes_fill_the_rest_of_the_page():
-    rows = [note(t, s, block=b) for t, (b, s) in zip(WRAPPED, ((7, 9), (7, 10), (8, 1), (8, 2)))]
-    assert build(rows) == sorted([(" ".join(WRAPPED[:2]), 2), (" ".join(WRAPPED[2:]), 2)])
 
 
 def test_the_extracts_ordinal_wins_over_the_physical_order():

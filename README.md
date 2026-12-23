@@ -236,8 +236,8 @@ Run this after a successful `refresh`. It rebuilds:
   note holds (1 = as filed), and a joined note carries its first row's
   lineage. The order comes from `irs_extract.schedule_o.group_ordinal` for
   the filings our IRS patch loaded, and otherwise from physical row order,
-  which Postgres does not guarantee: there only rows stored directly one
-  after the other are joined.
+  which Postgres does not guarantee: there only rows stored one after
+  the other, or over a page break, are joined.
 
 The build records itself in `datamart_meta.canonical_builds` together
 with the `ingest_run_id` of every staging input — so a downstream

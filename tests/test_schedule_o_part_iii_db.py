@@ -93,21 +93,6 @@ def test_the_sample_changes_only_where_lines_are_joined(session):
     assert words(before) == words(after)
 
 
-def test_the_end_of_a_page_is_its_last_row_also_where_rows_were_deleted(session):
-    # SYSTEM samples whole pages, so each page's last row is in the sample.
-    place = "split_part(btrim(t.ctid::text, '()'), ',', {})::int"
-    r = session.execute(text(f"""
-        WITH candidates AS MATERIALIZED ({cb._part_iii_candidates_sql(SAMPLE)}),
-             slots AS (SELECT {place.format(1)} AS block, {place.format(2)} AS slot FROM {SAMPLE} t),
-             places AS MATERIALIZED (SELECT block, slot, LEAD(slot) OVER (PARTITION BY block ORDER BY slot) AS next FROM slots)
-        SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE c._ends_page) AS ends,
-               COUNT(*) FILTER (WHERE c._ends_page <> (p.next IS NULL)) AS wrong,
-               COUNT(*) FILTER (WHERE p.next > p.slot + 1) AS before_a_hole
-        FROM candidates c JOIN places p ON p.block = c._block AND p.slot = c._slot""")).one()
-    print(f"\n{r.n:,} notes, {r.ends:,} at the end of their page, {r.before_a_hole:,} before a deleted row")
-    assert r.wrong == 0 and 0 < r.ends < r.n
-
-
 def test_gulf_of_alaska_keeper_reads_as_filed(session):
     rows = [r for r in notes(session, EXTRACT, eins=["204422292"]) if r.taxyear == "2025"]
     for r in rows:

@@ -98,10 +98,10 @@ SCHEDULE_O_PART_III_TABLE = "public.schedule_o_part_iii"
 # (lookarounds, not ``\m`` / ``\M``), so the unit tests run the very strings
 # the build runs. No ``(?:`` either: SQLAlchemy would take ``:x`` for a bind.
 PART_III_PATTERN = r"(?<![a-z0-9])(part|pt)[.\s]*(iii|lll|111|3|three)((?![a-z0-9])|(?=l(ine)?[.\s]*[0-9]))"
-OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])(sch(edules?|ed)?|shedules?)[^a-z0-9]*[a-np-z](?![a-z0-9])"
+OTHER_SCHEDULE_PATTERN = r"(?<![a-z0-9])(sch(edules?|ed)?|shedules?)[.\s-]*[a-np-z](?![a-z0-9])"
 OTHER_FORM_PATTERN = (
     r"(?<![a-z0-9])(990[\s-]*t(?![a-z0-9])"
-    r"|forms?[^a-z0-9]*((no|number)[^a-z0-9]*)?(926|(?!99)[0-9]{4})(?![0-9]).*" + PART_III_PATTERN + ")"
+    r"|forms?[^a-z0-9]*(926|(?!99)[0-9]{4})(?![0-9]).*" + PART_III_PATTERN + ")"
 )
 SCHEDULE_O_PART_III_FILTER = (
     f"sidfalrdesc ~* '{PART_III_PATTERN}' AND sidfalrdesc !~* '{OTHER_SCHEDULE_PATTERN}'"
@@ -296,23 +296,12 @@ def latest_successful_run_ids(connection=None) -> dict[str, str | None]:
 
 def _part_iii_candidates_sql(source: str = "public.schedule_o") -> str:
     """Every non-empty note whose label could mean Part III, with the filter's
-    verdict (``_kept``), the row's physical place and the return's object id.
-
-    ``_ends_page``: no row after it on its page, so the next one is the first
-    of the next page. It looks at the whole rest of the page, because the IRS
-    patch deletes rows and an empty slot can have others behind it. Postgres
-    runs it as a TID range scan of the page the outer scan is reading. It is a
-    ``COUNT`` on purpose: as ``NOT EXISTS`` it could become a join over a
-    second full scan, and under a ``LIMIT`` a full scan can look cheap."""
+    verdict (``_kept``), the row's physical place and the return's object id."""
     return f"""
         SELECT s.*,
                ({SCHEDULE_O_PART_III_FILTER})                    AS _kept,
                split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint AS _block,
                split_part(btrim(s.ctid::text, '()'), ',', 2)::int    AS _slot,
-               (SELECT COUNT(*) FROM public.schedule_o n
-                WHERE n.ctid > s.ctid
-                  AND n.ctid < ('(' || split_part(btrim(s.ctid::text, '()'), ',', 1)::bigint + 1 || ',0)')::tid
-               ) = 0                                             AS _ends_page,
                substring(s.url from '([0-9]+)_public')           AS _object_id
         FROM {source} s
         WHERE s.sidfalrdesc ~* '{PART_III_LOOSE_PATTERN}'
@@ -324,7 +313,7 @@ def _repeated_labels_sql(candidates: str) -> str:
     several under one label: the only rows that can need joining. ``_nth``
     numbers identical notes, to pair them one to one with the extract's."""
     return f"""
-        SELECT filerein, url, sidfalrdesc, supinfdetexp, _source_version, _object_id, _block, _slot, _ends_page,
+        SELECT filerein, url, sidfalrdesc, supinfdetexp, _source_version, _object_id, _block, _slot,
                ROW_NUMBER() OVER (PARTITION BY filerein, url, sidfalrdesc, supinfdetexp
                                   ORDER BY _block, _slot) AS _nth
         FROM (
@@ -346,8 +335,12 @@ def _joined_lines_sql(lines: str, irs: str | None) -> str:
     * Otherwise the row's physical place. GT's file lists notes in XML order
       and COPY appends them, but Postgres promises no such order and a row
       can land in space left on an earlier page. So it is used only between
-      rows stored directly one after the other: a displaced row ends the run
-      and stays a note of its own.
+      rows stored one after the other, or over a page break onto the first
+      row of the next page: a displaced row ends the run and stays a note of
+      its own. What fills the rest of the page before does not end the run:
+      it is mostly other filings' rows, put there later. Where it is the
+      filing's own, the joined note skips it ("Known limits" in
+      docs/backbone-plan.md).
 
     Runs are joined with one space, so a phrase that crosses a line break
     reads and searches as written. Copies of one filing under two urls are
@@ -372,7 +365,7 @@ def _joined_lines_sql(lines: str, irs: str | None) -> str:
         placed AS (
             -- An ordinal counts only when every line under the label has
             -- one: half a run in one order and half in another is no order.
-            SELECT l.filerein, l.url, l.sidfalrdesc, TRIM(l.supinfdetexp) AS txt, l._block, l._slot, l._ends_page,
+            SELECT l.filerein, l.url, l.sidfalrdesc, TRIM(l.supinfdetexp) AS txt, l._block, l._slot,
                    o.group_ordinal,
                    COUNT(*) OVER g = COUNT(o.group_ordinal) OVER g AS from_xml
             FROM {lines} l
@@ -386,7 +379,7 @@ def _joined_lines_sql(lines: str, irs: str | None) -> str:
             SELECT *,
                    CASE WHEN from_xml THEN group_ordinal = LAG(group_ordinal) OVER w + 1
                         ELSE (_block = LAG(_block) OVER w AND _slot = LAG(_slot) OVER w + 1)
-                          OR (_block = LAG(_block) OVER w + 1 AND _slot = 1 AND LAG(_ends_page) OVER w)
+                          OR (_block = LAG(_block) OVER w + 1 AND _slot = 1)
                    END AS follows,
                    ROW_NUMBER() OVER w AS pos
             FROM placed

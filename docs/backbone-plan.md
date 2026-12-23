@@ -161,7 +161,7 @@ These run as a rolling backlog once Phases 1–2 make iteration safe.
 | Order from | Guarantee | Used |
 |---|---|---|
 | `irs_extract.schedule_o.group_ordinal` | The note's position in the IRS XML. Exact, but only for the batches we extracted (2024 on). | Yes, for rows stamped `irs:` |
-| Physical row order (`ctid`) | None from Postgres. In practice: GT's CSV lists notes in XML order (4,703 of 4,703 filings compared with our extract) and COPY appends them; our table follows the CSV on 1,635 of 1,639 pre-2024 filings. | Yes, for the rest, and only between directly adjacent rows, so a displaced row stays a separate note instead of landing mid-paragraph |
+| Physical row order (`ctid`) | None from Postgres. In practice: GT's CSV lists notes in XML order (4,703 of 4,703 filings compared with our extract) and COPY appends them; our table follows the CSV on 1,635 of 1,639 pre-2024 filings. | Yes, for the rest, and only between adjacent rows or over a page break onto the next page's first row, so a displaced row stays a separate note instead of landing mid-paragraph |
 | A row number stamped at ingestion | Exact to GT's file. Needs a new lineage column on every staging table or a special case for this one, a reload of the 26 GB table and the patch after it. | No: it would only firm up pre-2024 filings, which `nonprofit_text` reads only for orgs with nothing newer |
 
 Known limits of the joining:
@@ -169,6 +169,13 @@ Known limits of the joining:
 - A run counts as wrapped print by a rule on line widths, not by a flag in
   the filing. Some short lists are joined into one note, and wrapped text with
   very uneven lines is left as filed.
+- A run goes on over a page break whatever else is stored at the end of the
+  page before. Among 656,262 notes that decided 56 breaks. In 36 the rows
+  between were other filings', put into leftover space, and the text went on
+  in 35 of them. In 20 they were the filing's own, so a joined note can skip
+  a piece there; the piece stays a note of its own. Ending the run at all
+  56 joined no more in total (13,750 line breaks against 13,760), so the check
+  for it came out again.
 - Lines join within one label only. Gulf of Alaska Keeper's 2025 text starts
   under "Part III Line 4a" and goes on under "Part III Line 4", so the phrase
   across those two labels is still cut.
